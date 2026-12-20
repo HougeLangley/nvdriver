@@ -2489,7 +2489,7 @@ impl Ga10xGpu {
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res
-        } else if n >= h + len {
+        } else if n >= h {
             fw::rd32(b, 12).unwrap_or(0x40)
         } else {
             0x40
@@ -4618,7 +4618,7 @@ impl Ga10xGpu {
         );
     }
 
-    fn publish_laptop_tgp_yielded_locked(&self, gen_id: u32) {
+    fn publish_laptop_tgp_for_gen_locked(&self, outcome: LaptopTgpSyncOutcome, gen_id: u32) {
         let (_, allow_override, raw_target_mw, failclosed_epoch, _) = read_laptop_tgp_snapshot();
         let ac_online = if self.laptop_tgp_acked_failclosed_epoch != failclosed_epoch {
             false
@@ -4626,7 +4626,7 @@ impl Ga10xGpu {
             acpi_is_ac_online()
         };
         self.publish_laptop_tgp_procfs_locked(
-            LaptopTgpSyncOutcome::Settled,
+            outcome,
             gen_id,
             allow_override,
             raw_target_mw,
@@ -5071,17 +5071,22 @@ impl Ga10xGpu {
             self.laptop_tgp_yielded_valid = true;
             self.laptop_tgp_yielded_gen = gen_before;
             self.laptop_tgp_yielded_policy = eff_policy_idx;
-            self.publish_laptop_tgp_yielded_locked(gen_before);
+            self.publish_laptop_tgp_for_gen_locked(LaptopTgpSyncOutcome::Settled, gen_before);
         } else if self.laptop_tgp_guard.is_active() {
             self.laptop_tgp_ext_ambiguous = true;
             self.laptop_tgp_ext_ambiguous_policy = eff_policy_idx;
             self.laptop_tgp_ext_ambiguous_gen = gen_before;
             self.laptop_tgp_ext_ambiguous_mw = requested_mw;
             match self.reconcile_external_power_limit_locked() {
-                Ok(true) => self.publish_laptop_tgp_yielded_locked(gen_before),
+                Ok(true) => self
+                    .publish_laptop_tgp_for_gen_locked(LaptopTgpSyncOutcome::Settled, gen_before),
                 Ok(false) => {}
                 Err(()) => {
                     self.sync_pending_tgp_record_locked();
+                    self.publish_laptop_tgp_for_gen_locked(
+                        LaptopTgpSyncOutcome::RetryApply,
+                        gen_before,
+                    );
                     #[cfg(not(any(test, feature = "host")))]
                     {
                         // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only

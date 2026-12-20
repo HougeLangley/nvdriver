@@ -1628,7 +1628,6 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     struct nv_rs_laptop_tgp_snapshot tgp;
 
     (void)v;
-    nv_rs_laptop_tgp_snapshot(&tgp);
     seq_puts(m, "Runtime D3 status:          Not supported\n");
     seq_puts(m, "Video Memory:               Active\n");
     seq_puts(m, "\nGPU Hardware Support:\n");
@@ -1655,6 +1654,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
         u32 tgp_pub_gen = 0u;
         u32 tgp_pub_target = 0u;
 
+        /* Snapshot the published tuple before reading module configuration (keeping the
+         * parameter mutex outside the spinlock) so tgp.gen is never older than tgp_pub_gen. */
         if (node) {
             unsigned long flags;
 
@@ -1666,6 +1667,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
             tgp_pub_target = node->laptop_tgp_target_mw;
             spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         }
+        nv_rs_laptop_tgp_snapshot(&tgp);
 
         if (tgp_state == NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING) {
             if (tgp_last_st != 0u)
