@@ -856,6 +856,20 @@ pub(crate) struct DispInstBind {
     pub chn_num: u32,
     pub hash_slot: u16,
     pub inst_32b_idx: u16,
+    /// Committed 5-dword hardware descriptor `[w0..w4]` for collision detection.
+    pub desc: [u32; 5],
+}
+
+impl DispInstBind {
+    /// Element-wise descriptor comparison (avoids lowering slice `==` to `memcmp`).
+    #[inline]
+    pub(crate) fn matches_desc(&self, d: &[u32; 5]) -> bool {
+        self.desc[0] == d[0]
+            && self.desc[1] == d[1]
+            && self.desc[2] == d[2]
+            && self.desc[3] == d[3]
+            && self.desc[4] == d[4]
+    }
 }
 
 /// Overflow NVENC resource-lock (`0x2080_8163`) slot held by a client beyond GSP-RM's
@@ -2292,8 +2306,9 @@ impl Ga10xGpu {
         }
     }
 
-    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
-    /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01` on R580/615, `rpc_alloc_memory_v30_0A` on R620+,
+    /// `func::ALLOC_MEMORY = 0x04`): registers a contiguous physical/DMA memory descriptor with
+    /// GSP-RM, returning the RM status.
     /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
     /// `(hdr.client, hdr.memory)` before registering a new firmware object under that key.
     #[inline(never)]
