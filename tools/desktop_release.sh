@@ -1002,6 +1002,171 @@ nv_rs_is_u32_dec() {
     [ "${#v}" -eq 10 ] && [[ ! "$v" > "4294967295" ]]
 }
 
+# Parses an unsigned 32-bit integer in Linux kstrtouint(val, 0, ...) format (decimal, 0-octal,
+# or 0x-hex) without Bash 64-bit wraparound and prints its canonical decimal value.
+nv_rs_parse_u32_any() {
+    local v="$1" body
+    local LC_ALL=C
+    if [[ "$v" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+        body="${v:2}"
+        body="${body#"${body%%[!0]*}"}"
+        if [ -z "$body" ]; then
+            printf '0\n'
+            return 0
+        fi
+        [ "${#body}" -le 8 ] || return 1
+        printf '%u\n' "$(( 16#$body ))"
+        return 0
+    fi
+    if [[ "$v" =~ ^0[0-7]+$ ]]; then
+        body="${v#"${v%%[!0]*}"}"
+        if [ -z "$body" ]; then
+            printf '0\n'
+            return 0
+        fi
+        if [ "${#body}" -lt 11 ] || { [ "${#body}" -eq 11 ] && [[ ! "$body" > "37777777777" ]]; }; then
+            printf '%u\n' "$(( 8#$body ))"
+            return 0
+        fi
+        return 1
+    fi
+    nv_rs_is_u32_dec "$v" || return 1
+    printf '%u\n' "$(( 10#$v ))"
+}
+
+# Splits a modprobe options or /proc/cmdline string into whitespace-separated tokens while
+# keeping quoted values (single or double quotes) intact as single tokens.
+nv_rs_split_option_tokens() {
+    local line="$1"
+    local i=0 len=${#line} ch quote="" tok=""
+    NV_RS_OPT_TOKENS=()
+    while [ "$i" -lt "$len" ]; do
+        ch="${line:i:1}"
+        if [ -n "$quote" ]; then
+            if [ "$ch" = "$quote" ]; then
+                quote=""
+            else
+                tok+="$ch"
+            fi
+        else
+            case "$ch" in
+                '"'|"'") quote="$ch" ;;
+                [[:space:]])
+                    if [ -n "$tok" ]; then
+                        NV_RS_OPT_TOKENS+=("$tok")
+                        tok=""
+                    fi
+                    ;;
+                *) tok+="$ch" ;;
+            esac
+        fi
+        i=$(( i + 1 ))
+    done
+    [ -z "$quote" ] || return 1
+    if [ -n "$tok" ]; then
+        NV_RS_OPT_TOKENS+=("$tok")
+    fi
+}
+
+# Validates and records a single NVreg_DeviceFile{UID,GID,Mode} assignment into cfg_{uid,gid,mode}.
+nv_rs_record_devfile_opt() {
+    local k="${1//-/_}" v="$2" parsed
+    case "$k" in
+        NVreg_DeviceFileUID|NVreg_DeviceFileGID|NVreg_DeviceFileMode) ;;
+        *) return 0 ;;
+    esac
+    parsed="$(nv_rs_parse_u32_any "$v")" || {
+        echo "error: invalid configured ${k}='${v}'" >&2
+        return 1
+    }
+    case "$k" in
+        NVreg_DeviceFileUID)
+            [ "$parsed" -ne 4294967295 ] || { echo "error: unsupported sentinel ${k}=4294967295" >&2; return 1; }
+            NV_RS_CFG_UID="$parsed"
+            ;;
+        NVreg_DeviceFileGID)
+            [ "$parsed" -ne 4294967295 ] || { echo "error: unsupported sentinel ${k}=4294967295" >&2; return 1; }
+            NV_RS_CFG_GID="$parsed"
+            ;;
+        NVreg_DeviceFileMode)
+            NV_RS_CFG_MODE="$parsed"
+            ;;
+    esac
+}
+
+# Collects configured NVreg_DeviceFile{UID,GID,Mode} options for nvidia_rs from modprobe
+# configuration (modprobe --showconfig) and /proc/cmdline into NV_RS_CONFIGURED_DEVFILE_ARGS
+# (as canonical decimal key=value arguments for insmod). Fails closed on unreadable/invalid
+# configured values or the (uid_t)/(gid_t)-1 sentinel (4294967295).
+nv_rs_collect_configured_devfile_args() {
+    local cfg_dir="${NV_RS_MODPROBE_CONFIG_DIR:-}"
+    local cmdline_file="${NV_RS_PROC_CMDLINE:-/proc/cmdline}"
+    local mp="" cfg_out="" line kw mod rest tok kv
+    NV_RS_CFG_UID=""
+    NV_RS_CFG_GID=""
+    NV_RS_CFG_MODE=""
+    NV_RS_CONFIGURED_DEVFILE_ARGS=()
+
+    if command -v modprobe >/dev/null 2>&1; then
+        mp="modprobe"
+    elif [ -x /usr/sbin/modprobe ]; then
+        mp="/usr/sbin/modprobe"
+    elif [ -x /sbin/modprobe ]; then
+        mp="/sbin/modprobe"
+    fi
+    if [ -n "$mp" ]; then
+        if [ -n "$cfg_dir" ]; then
+            cfg_out="$("$mp" -C "$cfg_dir" --showconfig)" || {
+                echo "error: modprobe -C ${cfg_dir} --showconfig failed" >&2
+                return 1
+            }
+        else
+            cfg_out="$("$mp" --showconfig)" || {
+                echo "error: modprobe --showconfig failed" >&2
+                return 1
+            }
+        fi
+        while IFS= read -r line; do
+            case "$line" in
+                options\ *) ;;
+                *) continue ;;
+            esac
+            read -r kw mod rest <<< "$line"
+            [ "$kw" = "options" ] || continue
+            mod="${mod//-/_}"
+            [ "$mod" = "nvidia_rs" ] || continue
+            nv_rs_split_option_tokens "$rest" || {
+                echo "error: malformed modprobe options line for nvidia_rs" >&2
+                return 1
+            }
+            for tok in "${NV_RS_OPT_TOKENS[@]}"; do
+                [[ "$tok" == *=* ]] || continue
+                nv_rs_record_devfile_opt "${tok%%=*}" "${tok#*=}" || return 1
+            done
+        done <<< "$cfg_out"
+    fi
+
+    if [ -r "$cmdline_file" ]; then
+        local cmdline=""
+        IFS= read -r cmdline < "$cmdline_file" || true
+        if [ -n "$cmdline" ] && nv_rs_split_option_tokens "$cmdline"; then
+            for tok in "${NV_RS_OPT_TOKENS[@]}"; do
+                case "$tok" in
+                    nvidia_rs.*=*|nvidia-rs.*=*)
+                        kv="${tok#*.}"
+                        nv_rs_record_devfile_opt "${kv%%=*}" "${kv#*=}" || return 1
+                        ;;
+                esac
+            done
+        fi
+    fi
+
+    [ -n "$NV_RS_CFG_UID" ] && NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileUID=${NV_RS_CFG_UID}")
+    [ -n "$NV_RS_CFG_GID" ] && NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileGID=${NV_RS_CFG_GID}")
+    [ -n "$NV_RS_CFG_MODE" ] && NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileMode=${NV_RS_CFG_MODE}")
+    return 0
+}
+
 # Reads DeviceFile{UID,GID,Mode} from /proc/driver/nvidia/params (kernel-formatted decimal u32)
 # into NV_RS_DEVFILE_{UID,GID,MODE_OCT}. Sets NV_RS_DEVFILE_POLICY_PRESENT=1 on success.
 # If the params file is absent (e.g. CONFIG_PROC_FS=n or mock sandbox), leaves fail-closed
@@ -1030,7 +1195,9 @@ nv_rs_load_devnode_policy() {
             DeviceFileMode) mode_dec="$val" ;;
         esac
     done < "$params"
-    if ! nv_rs_is_u32_dec "$uid" || ! nv_rs_is_u32_dec "$gid" || ! nv_rs_is_u32_dec "$mode_dec"; then
+    # Reject invalid values and the (uid_t)/(gid_t)-1 sentinel (4294967295) that GNU chown rejects.
+    if ! nv_rs_is_u32_dec "$uid" || ! nv_rs_is_u32_dec "$gid" || ! nv_rs_is_u32_dec "$mode_dec" \
+        || [ "$(( 10#$uid ))" -eq 4294967295 ] || [ "$(( 10#$gid ))" -eq 4294967295 ]; then
         echo "error: incomplete or invalid DeviceFile policy in ${params}" >&2
         return 1
     fi
@@ -1044,9 +1211,12 @@ nv_rs_load_devnode_policy() {
 # Applies NV_RS_DEVFILE_{UID,GID,MODE_OCT} to a real character device node (never follows symlinks).
 # When created=0 (pre-existing node), never widens a stricter administrator/udev policy:
 #  - skips when procfs params are absent, mode is 0000 (udev-only), or policy is stock 0:0/0666;
-#  - when owner/group already matches (or policy is root-only), only tightens (cur_mode & policy_mode);
-#  - when a non-zero UID/GID policy is set and owner/group differs (e.g. kernel's initial 0:0/0600),
-#    applies chmod 0000 -> chown -> chmod with explicit || return 1 so a failed chown never widens.
+#  - only performs full ownership+mode handoff on unprovisioned initial kernel nodes (0:0/0600)
+#    when a non-zero UID or GID policy is active;
+#  - for all other existing nodes (matching owner/group, root-only policy, or admin-provisioned
+#    ownership/mode such as 0:44/0600 or 0:0/0000), preserves ownership and only tightens mode.
+# When created=1 (freshly mknod'd at 0000), removes the half-created node if chown/chmod fails
+# so retries never encounter a stranded 0000 inode.
 nv_rs_apply_devnode_policy() {
     local dst="$1"
     local created="${2:-0}"
@@ -1054,7 +1224,7 @@ nv_rs_apply_devnode_policy() {
     local target_gid="${NV_RS_DEVFILE_GID:-0}"
     local target_mode="${NV_RS_DEVFILE_MODE_OCT:-0600}"
     local policy_present="${NV_RS_DEVFILE_POLICY_PRESENT:-0}"
-    local cur_uid cur_gid cur_mode eff_mode
+    local cur_uid cur_gid cur_mode cur_mode_oct eff_mode
     [ -c "$dst" ] && [ ! -L "$dst" ] || return 0
     if [ "$created" -eq 0 ]; then
         if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
@@ -1065,17 +1235,23 @@ nv_rs_apply_devnode_policy() {
         fi
         read -r cur_uid cur_gid cur_mode < <(stat -c '%u %g %a' "$dst" 2>/dev/null) || return 1
         [[ "$cur_uid" =~ ^[0-9]+$ && "$cur_gid" =~ ^[0-9]+$ && "$cur_mode" =~ ^[0-7]{1,4}$ ]] || return 1
-        if [ "$cur_uid" -eq "$target_uid" ] && [ "$cur_gid" -eq "$target_gid" ]; then
-            eff_mode="$(printf '%04o' "$(( 8#$cur_mode & 8#$target_mode ))")"
-            if [ "$eff_mode" != "$(printf '%04o' "$(( 8#$cur_mode ))")" ]; then
-                chmod "$eff_mode" "$dst" || return 1
+        cur_mode_oct="$(printf '%04o' "$(( 8#$cur_mode ))")"
+        if [ "$target_uid" -ne 0 ] || [ "$target_gid" -ne 0 ]; then
+            if [ "$cur_uid" -ne 0 ] || [ "$cur_gid" -ne 0 ] || [ "$cur_mode_oct" != "0600" ]; then
+                # Not an unprovisioned initial kernel node (0:0/0600): preserve admin/udev
+                # ownership and only tighten permissions if the node already matches policy owner.
+                if [ "$cur_uid" -eq "$target_uid" ] && [ "$cur_gid" -eq "$target_gid" ]; then
+                    eff_mode="$(printf '%04o' "$(( 8#$cur_mode & 8#$target_mode ))")"
+                    if [ "$eff_mode" != "$cur_mode_oct" ]; then
+                        chmod "$eff_mode" "$dst" || return 1
+                    fi
+                fi
+                return 0
             fi
-            return 0
-        fi
-        if [ "$target_uid" -eq 0 ] && [ "$target_gid" -eq 0 ]; then
+        else
             # Policy restricts mode only; never clobber an admin udev group or widen mode.
             eff_mode="$(printf '%04o' "$(( 8#$cur_mode & 8#$target_mode ))")"
-            if [ "$eff_mode" != "$(printf '%04o' "$(( 8#$cur_mode ))")" ]; then
+            if [ "$eff_mode" != "$cur_mode_oct" ]; then
                 chmod "$eff_mode" "$dst" || return 1
             fi
             return 0
@@ -1091,9 +1267,12 @@ nv_rs_apply_devnode_policy() {
     fi
     # Drop access before chown so there is no window where a stale mode exposes the node.
     # Explicit || return 1 preserves fail-closed semantics even if a caller uses || true.
-    chmod 0000 "$dst" || return 1
-    chown --no-dereference "${target_uid}:${target_gid}" "$dst" || return 1
-    chmod "$target_mode" "$dst" || return 1
+    if ! chmod 0000 "$dst" \
+        || ! chown --no-dereference "${target_uid}:${target_gid}" "$dst" \
+        || ! chmod "$target_mode" "$dst"; then
+        [ "$created" -eq 1 ] && rm -f "$dst" || true
+        return 1
+    fi
 }
 
 # Applies the loaded kernel DeviceFile policy to every nvidia_rs control, GPU, UVM, and
@@ -1133,7 +1312,7 @@ nv_rs_apply_devnode_policy_all() {
 # fails closed if any of the three parameter files exists while another is missing or invalid.
 nv_rs_save_live_devfile_args() {
     local pdir="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}"
-    local any=0 p pfile val
+    local any=0 p pfile val parsed
     SAVED_DEVFILE_ARGS=()
     for p in NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; do
         if [ -e "${pdir}/${p}" ]; then
@@ -1153,6 +1332,11 @@ nv_rs_save_live_devfile_args() {
             echo "error: invalid live ${p}='${val}' in ${pfile}" >&2
             return 1
         fi
-        SAVED_DEVFILE_ARGS+=("${p}=$(( 10#$val ))")
+        parsed="$(( 10#$val ))"
+        if { [ "$p" = "NVreg_DeviceFileUID" ] || [ "$p" = "NVreg_DeviceFileGID" ]; } && [ "$parsed" -eq 4294967295 ]; then
+            echo "error: unsupported sentinel live ${p}=4294967295 in ${pfile}" >&2
+            return 1
+        fi
+        SAVED_DEVFILE_ARGS+=("${p}=${parsed}")
     done
 }

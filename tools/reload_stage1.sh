@@ -300,11 +300,9 @@ restore_module() { # fails when the module could not be loaded again
                 mknod -m 0000 /dev/nvidia-modeset c 195 254 || return 1
                 modeset_created=1
             fi
-            if ! nv_rs_load_devnode_policy 2>/dev/null; then
-                NV_RS_DEVFILE_UID=0
-                NV_RS_DEVFILE_GID=0
-                NV_RS_DEVFILE_MODE_OCT="0600"
-                NV_RS_DEVFILE_POLICY_PRESENT=0
+            if ! nv_rs_load_devnode_policy; then
+                [ "$modeset_created" -eq 1 ] && rm -f /dev/nvidia-modeset || true
+                return 1
             fi
             nv_rs_apply_devnode_policy /dev/nvidia-modeset "$modeset_created" || return 1
             ;;
@@ -313,11 +311,11 @@ restore_module() { # fails when the module could not be loaded again
             ;;
         nvidia_rs_modeset)
             insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
-            if nv_rs_load_devnode_policy 2>/dev/null; then
-                nv_rs_apply_devnode_policy /dev/nvidia-rs-modeset 0 || return 1
-            fi
+            nv_rs_load_devnode_policy || return 1
+            nv_rs_apply_devnode_policy /dev/nvidia-rs-modeset 0 || return 1
+            nv_rs_apply_devnode_policy /dev/nvidia-modeset 0 || return 1
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
-                ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
+                ln -sf nvidia-rs-modeset /dev/nvidia-modeset || return 1
             fi
             ;;
         nvidia_rs_drm)
@@ -379,6 +377,8 @@ rollback_teardown() {
 
 SAVED_DEVFILE_ARGS=()
 nv_rs_save_live_devfile_args || exit 1
+# Validate the live procfs policy before stopping the display manager.
+nv_rs_load_devnode_policy || exit 1
 
 echo "=== 1. Stopping ${DM_SERVICE} ==="
 nv_rs_dm "${INIT_SYSTEM}" stop "${DM_SERVICE}" || true

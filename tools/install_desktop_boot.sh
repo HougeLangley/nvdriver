@@ -356,6 +356,11 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
+EOF
+    declare -f nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args nv_rs_load_devnode_policy nv_rs_apply_devnode_policy nv_rs_apply_devnode_policy_all
+    cat <<'EOF'
+nv_rs_collect_configured_devfile_args
+
 if [ ! -d /sys/module/nvidia_rs ]; then
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
     insmod "${MOD_DIR}/nvidia_rs.ko" \
@@ -363,7 +368,8 @@ if [ ! -d /sys/module/nvidia_rs ]; then
         uvm_sysfs_compat=1 \
         pci_target="${PCI_BDF}" \
         runtime_engines=1 \
-        "${RELEASE_ARGS[@]}"
+        "${RELEASE_ARGS[@]}" \
+        "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"
 else
     check_nvidia_rs_param() {
         local param="$1" expected="$2" pfile="/sys/module/nvidia_rs/parameters/$1" actual
@@ -390,7 +396,7 @@ else
     fi
     check_nvidia_rs_param pci_target "${PCI_BDF}"
     check_nvidia_rs_param runtime_engines __BOOL_TRUE__
-    for arg in "${RELEASE_ARGS[@]}"; do
+    for arg in "${RELEASE_ARGS[@]}" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"; do
         check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
     done
 fi
@@ -404,9 +410,6 @@ if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
 fi
 
 # Apply kernel-reported DeviceFile{UID,GID,Mode} policy and UVM symlink.
-EOF
-    declare -f nv_rs_is_u32_dec nv_rs_load_devnode_policy nv_rs_apply_devnode_policy nv_rs_apply_devnode_policy_all
-    cat <<'EOF'
 nv_rs_load_devnode_policy
 nv_rs_apply_devnode_policy_all
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
@@ -426,6 +429,7 @@ if [ "$STAGE" = "stage1" ]; then
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"
     nv_rs_apply_devnode_policy /dev/nvidia-rs-modeset 0
+    nv_rs_apply_devnode_policy /dev/nvidia-modeset 0
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
         ln -sf nvidia-rs-modeset /dev/nvidia-modeset
     fi

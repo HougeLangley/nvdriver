@@ -86,6 +86,14 @@ class DesktopDevnodePolicy(unittest.TestCase):
             p = self.run_bash("nv_rs_load_devnode_policy", env={"NV_RS_PROC_PARAMS": str(overflow)})
             self.assertNotEqual(p.returncode, 0)
 
+            sentinel = Path(td) / "sentinel"
+            sentinel.write_text(
+                "DeviceFileUID: 4294967295\nDeviceFileGID: 0\nDeviceFileMode: 432\n",
+                encoding="utf-8",
+            )
+            p = self.run_bash("nv_rs_load_devnode_policy", env={"NV_RS_PROC_PARAMS": str(sentinel)})
+            self.assertNotEqual(p.returncode, 0)
+
     def _make_mock_bin(self, root, *, stat_output="0 0 600", chown_status=0):
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
@@ -169,6 +177,10 @@ class DesktopDevnodePolicy(unittest.TestCase):
             ("0 0 666", "1", "0", "0", "0660", ["chmod 0660 /dev/null"]),
             # Matching UID:GID with stricter 0600 stays 0600 (not widened to 0660).
             ("1000 44 600", "1", "1000", "44", "0660", []),
+            # Different non-root ownership (e.g. admin udev rule set 0:44/0600) is NOT widened or chowned.
+            ("0 44 600", "1", "1000", "44", "0660", []),
+            # Intentionally closed 0:0/0000 node is NOT widened by a non-zero UID/GID policy.
+            ("0 0 0", "1", "1000", "44", "0660", []),
             # Mode 0 (udev-only) leaves existing node untouched.
             ("0 44 660", "1", "0", "0", "0000", []),
             # Absent procfs params leaves existing node untouched.
@@ -217,8 +229,9 @@ class DesktopDevnodePolicy(unittest.TestCase):
 
     def test_embedded_boot_helpers_pass_bash_syntax_check(self):
         p = self.run_bash(
-            'declare -f nv_rs_is_u32_dec nv_rs_load_devnode_policy '
-            'nv_rs_apply_devnode_policy nv_rs_apply_devnode_policy_all'
+            'declare -f nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens '
+            'nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args '
+            'nv_rs_load_devnode_policy nv_rs_apply_devnode_policy nv_rs_apply_devnode_policy_all'
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         with tempfile.TemporaryDirectory() as td:
@@ -226,6 +239,114 @@ class DesktopDevnodePolicy(unittest.TestCase):
             snippet.write_text("#!/bin/bash\nset -euo pipefail\n" + p.stdout, encoding="utf-8")
             chk = subprocess.run(["bash", "-n", str(snippet)], capture_output=True, text=True, timeout=5)
             self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_collect_configured_devfile_args_from_modprobe_and_cmdline(self):
+        if not (shutil.which("modprobe") or Path("/usr/sbin/modprobe").exists() or Path("/sbin/modprobe").exists()):
+            self.skipTest("modprobe not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "modprobe.d"
+            cfg_dir.mkdir()
+            (cfg_dir / "10-base.conf").write_text(
+                'options nvidia-rs NVreg_DeviceFileUID=1000 NVreg_DeviceFileMode=0666 '
+                'NVreg_RegistryDwords="Foo=1; NVreg_DeviceFileMode=0600"\n',
+                encoding="utf-8",
+            )
+            (cfg_dir / "20-override.conf").write_text(
+                'options nvidia_rs NVreg-DeviceFileGID="44" NVreg_DeviceFileMode=0x1b0\n',
+                encoding="utf-8",
+            )
+            cmdline = root / "cmdline"
+            cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
+            p = self.run_bash(
+                'nv_rs_collect_configured_devfile_args && printf "%s\\n" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
+                env={
+                    "PATH": "/usr/sbin:/sbin:/usr/bin:/bin",
+                    "NV_RS_MODPROBE_CONFIG_DIR": str(cfg_dir),
+                    "NV_RS_PROC_CMDLINE": str(cmdline),
+                },
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(
+                p.stdout.splitlines(),
+                [
+                    "NVreg_DeviceFileUID=1000",
+                    "NVreg_DeviceFileGID=44",
+                    "NVreg_DeviceFileMode=432",
+                ],
+            )
+
+            # /proc/cmdline overrides modprobe.d (matching Linux kernel precedence).
+            cmdline.write_text(
+                "root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode=0600 nvidia-rs.NVreg_DeviceFileUID=2000\n",
+                encoding="utf-8",
+            )
+            p = self.run_bash(
+                'nv_rs_collect_configured_devfile_args && printf "%s\\n" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
+                env={
+                    "PATH": "/usr/sbin:/sbin:/usr/bin:/bin",
+                    "NV_RS_MODPROBE_CONFIG_DIR": str(cfg_dir),
+                    "NV_RS_PROC_CMDLINE": str(cmdline),
+                },
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(
+                p.stdout.splitlines(),
+                [
+                    "NVreg_DeviceFileUID=2000",
+                    "NVreg_DeviceFileGID=44",
+                    "NVreg_DeviceFileMode=384",
+                ],
+            )
+
+            # Invalid value or 4294967295 sentinel fails closed.
+            for bad_line in (
+                "options nvidia_rs NVreg_DeviceFileMode=bogus\n",
+                "options nvidia_rs NVreg_DeviceFileUID=4294967295\n",
+            ):
+                bad_dir = root / f"bad-{abs(hash(bad_line))}"
+                bad_dir.mkdir()
+                (bad_dir / "10-bad.conf").write_text(bad_line, encoding="utf-8")
+                p = self.run_bash(
+                    "nv_rs_collect_configured_devfile_args",
+                    env={
+                        "PATH": "/usr/sbin:/sbin:/usr/bin:/bin",
+                        "NV_RS_MODPROBE_CONFIG_DIR": str(bad_dir),
+                        "NV_RS_PROC_CMDLINE": str(root / "no-cmdline"),
+                    },
+                )
+                self.assertNotEqual(p.returncode, 0, bad_line)
+
+    def test_created_node_cleanup_on_chown_failure(self):
+        if not Path("/dev/null").is_char_device():
+            self.skipTest("/dev/null char device not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_mock_bin(root, stat_output="0 0 0", chown_status=1)
+            rm_cmd = bin_dir / "rm"
+            rm_cmd.write_text(
+                '#!/bin/sh\nprintf "rm %s\\n" "$*" >> "$CMD_LOG"\nexit 0\n',
+                encoding="utf-8",
+            )
+            rm_cmd.chmod(0o755)
+            log = root / "cmd.log"
+            p = self.run_bash(
+                'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
+                'rc=0; nv_rs_apply_devnode_policy /dev/null 1 || rc=$?\n'
+                'printf "rc=%d\\n" "$rc"\n',
+                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CMD_LOG": str(log)},
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.strip(), "rc=1")
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                lines,
+                [
+                    "chmod 0000 /dev/null",
+                    "chown --no-dereference 1000:44 /dev/null",
+                    "rm -f /dev/null",
+                ],
+            )
 
     def test_save_live_devfile_args(self):
         with tempfile.TemporaryDirectory() as td:
@@ -266,6 +387,57 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 env={"NV_RS_MODULE_PARAMS_DIR": str(partial_dir)},
             )
             self.assertNotEqual(p.returncode, 0)
+
+    def test_rendered_boot_hook_syntax_and_devfile_forwarding(self):
+        installer = INSTALL_BOOT.read_text(encoding="utf-8")
+        parts = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
+        self.assertEqual(len(parts), 2)
+        renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + parts[1]
+        renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
+        render_script = f'. {shlex.quote(str(DESKTOP_RELEASE))}\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
+        rendered = subprocess.run(
+            ["bash", "-c", render_script],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        with tempfile.TemporaryDirectory() as td:
+            boot_sh = Path(td) / "nvidia-rs-boot.sh"
+            boot_sh.write_text(rendered.stdout, encoding="utf-8")
+            chk = subprocess.run(["bash", "-n", str(boot_sh)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertIn("nv_rs_collect_configured_devfile_args", rendered.stdout)
+        self.assertIn('"${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"', rendered.stdout)
+        self.assertIn("nv_rs_apply_devnode_policy /dev/nvidia-modeset 0", rendered.stdout)
+
+    def test_reload_restore_module_propagates_policy_load_errors(self):
+        reload_src = RELOAD_STAGE1.read_text(encoding="utf-8")
+        # Extract restore_module() body and run both branches against a malformed params file.
+        start = reload_src.index("restore_module() {")
+        end = reload_src.index("\nwait_nvidia_rs_unloadable()", start)
+        restore_fn = reload_src[start:end]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bad_params = root / "bad_params"
+            bad_params.write_text("DeviceFileUID: broken\n", encoding="utf-8")
+            for mod in ("nvidia_modeset", "nvidia_rs_modeset"):
+                with self.subTest(mod=mod):
+                    p = self.run_bash(
+                        f'STOCK_MODESET=/fake/nvidia-modeset.ko\n'
+                        f'MOD_DIR=/fake\n'
+                        f'SAVED_MODESET_ARGS=()\n'
+                        f'insmod() {{ return 0; }}\n'
+                        f'mknod() {{ return 0; }}\n'
+                        f'rm() {{ return 0; }}\n'
+                        f'ln() {{ return 0; }}\n'
+                        f'{restore_fn}\n'
+                        f'rc=0; restore_module {mod} || rc=$?\n'
+                        f'printf "rc=%d\\n" "$rc"\n',
+                        env={"NV_RS_PROC_PARAMS": str(bad_params)},
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(p.stdout.strip(), "rc=1")
 
     def test_scripts_have_no_hardcoded_0666_and_valid_syntax(self):
         install_src = INSTALL_BOOT.read_text(encoding="utf-8")
