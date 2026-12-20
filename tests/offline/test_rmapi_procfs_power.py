@@ -24,6 +24,7 @@ FUNCTIONS = (
     "nv_rs_proc_gpu_power_show",
     "nv_rs_rmapi_live_gpu_node_locked",
     "nv_rs_rmapi_set_gcx_support",
+    "nv_rs_rmapi_set_laptop_tgp_status",
 )
 
 FIXTURE = r"""
@@ -61,6 +62,9 @@ struct nv_rs_rmapi_gpu_node {
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
     atomic64_t power_cap_mw;
+    atomic_t laptop_tgp_state;
+    atomic_t laptop_tgp_applied_mw;
+    atomic_t laptop_tgp_last_status;
 };
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static int nv_rs_rmapi_gpu_dev_lock;
@@ -141,8 +145,23 @@ int main(void)
     laptop_tgp_snap.allow_override = 1;
     laptop_tgp_snap.target_mw = 0;
     show(node);
-    /* 6: Dynamic Boost present and opt-in laptop TGP armed with explicit target */
+    /* 6: Dynamic Boost present and opt-in laptop TGP armed with explicit target (pre-sync UNSET) */
     laptop_tgp_snap.target_mw = 140000;
+    show(node);
+    /* 7: Applied (clamped 125000 mW, target 140000 mW) */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_APPLIED, 125000, 0);
+    show(node);
+    /* 8: Not Applied after NV_ERR_INVALID_STATE (0x40) */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED, 0, 0x40);
+    show(node);
+    /* 9: Not Supported (status 0x56) */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_UNSUPPORTED, 0, 0x56);
+    show(node);
+    /* 10: Yielded to external writer */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_YIELDED, 0, 0);
+    show(node);
+    /* 11: Inactive on battery */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_DC_INACTIVE, 0, 0);
     show(node);
     return 0;
 }
@@ -187,8 +206,10 @@ def function(source, name):
 class ProcfsPowerTest(unittest.TestCase):
     def test_power_matches_stock_then_nvdriver_lines(self):
         source = SOURCE.read_text()
-        defines = "\n".join(re.findall(r"(?m)^#define NV_RS_RMAPI_GCX_\w+ .*$", source))
-        self.assertEqual(defines.count("#define"), 2)
+        defines = "\n".join(
+            re.findall(r"(?m)^#define (?:NV_RS_RMAPI_GCX_|NV_RS_LAPTOP_TGP_STATUS_)\w+ .*$", source)
+        )
+        self.assertEqual(defines.count("#define"), 11)
         program = "\n".join(
             [FIXTURE % {"defines": defines}] + [function(source, name) for name in FUNCTIONS] + [MAIN]
         )
@@ -218,6 +239,16 @@ class ProcfsPowerTest(unittest.TestCase):
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Armed (Default)"),
                 stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Armed (140000 mW target)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Applied (125000 mW, target 140000 mW)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Not Applied (status 0x40, target 140000 mW)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Not Supported (status 0x56)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Yielded (External Limit, target 140000 mW)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Inactive (On Battery / Fail-Closed)"),
             ],
         )
 

@@ -419,6 +419,7 @@ unsafe extern "C" {
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    fn nv_rs_rmapi_set_laptop_tgp_status(gpu_id: u32, state: u8, applied_mw: u32, last_status: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
     #[cfg(not(nv_rs_edu_guest))]
@@ -5017,6 +5018,25 @@ fn publish_power_cap_mw(gpu_id: u32, cap_mw: u32) {
     unsafe {
         nv_rs_rmapi_set_power_cap_mw(gpu_id, cap_mw);
         nv_rs_hwmon_set_limits(gpu_id, cap_mw, 0, 0);
+    }
+}
+
+/// Publishes the per-GPU laptop TGP override state to `/proc/driver/nvidia/gpus/<bdf>/power`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_laptop_tgp_status(
+    gpu_id: u32,
+    state: u8,
+    applied_mw: u32,
+    last_status: u32,
+) {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: plain integer values; the C side looks the GPU up under its own lock.
+        unsafe { nv_rs_rmapi_set_laptop_tgp_status(gpu_id, state, applied_mw, last_status) };
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        let _ = (gpu_id, state, applied_mw, last_status);
     }
 }
 

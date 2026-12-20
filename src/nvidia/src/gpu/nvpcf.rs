@@ -439,6 +439,120 @@ pub fn parse_tgp_policy_envelopes(info: &[u8]) -> ([TgpPolicyEnvelope; 3], usize
     (out, count)
 }
 
+/// Per-GPU `/proc/driver/nvidia/gpus/<bdf>/power` `Laptop TGP Override` status codes.
+/// Shared with `NV_RS_LAPTOP_TGP_STATUS_*` in `kernel-open/nvidia/rmapi_node.c`.
+pub const LAPTOP_TGP_STATUS_UNSET: u8 = 0;
+pub const LAPTOP_TGP_STATUS_NON_MOBILE: u8 = 1;
+pub const LAPTOP_TGP_STATUS_DEFAULT: u8 = 2;
+pub const LAPTOP_TGP_STATUS_APPLIED: u8 = 3;
+pub const LAPTOP_TGP_STATUS_DC_INACTIVE: u8 = 4;
+pub const LAPTOP_TGP_STATUS_YIELDED: u8 = 5;
+pub const LAPTOP_TGP_STATUS_UNSUPPORTED: u8 = 6;
+pub const LAPTOP_TGP_STATUS_NOT_APPLIED: u8 = 7;
+pub const LAPTOP_TGP_STATUS_PENDING: u8 = 8;
+
+/// Outcome of probing every candidate VBIOS TGP policy envelope via `0x2080_a61d`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TgpProbeOutcome {
+    /// A candidate policy index accepted `0x2080_a61d` with a decodable limit.
+    Ready(TgpPolicyEnvelope),
+    /// Every candidate returned a permanent unsupported RM status (or none existed).
+    Unsupported { last_status: u32 },
+    /// No candidate succeeded and at least one returned a non-permanent RM/transport error.
+    TransientError { last_status: u32 },
+}
+
+/// Evaluates every candidate VBIOS envelope in `envs` via `probe_fn(arb_policy_idx)`
+/// (`Ok(())` = readable/accepted, `Err((status, is_permanent))` = rejected).
+///
+/// Every candidate is tried before reporting failure so a non-permanent error such as
+/// `NV_ERR_INVALID_STATE` (`0x40`) on one semantic index does not shadow a working fallback.
+#[inline(never)]
+pub fn select_tgp_policy_envelope(
+    envs: &[TgpPolicyEnvelope],
+    mut probe_fn: impl FnMut(u8) -> Result<(), (u32, bool)>,
+) -> TgpProbeOutcome {
+    let mut saw_transient = false;
+    let mut transient_status = 0u32;
+    let mut perm_status = 0u32;
+    let mut i = 0usize;
+    while i < envs.len() {
+        let env = envs[i];
+        match probe_fn(env.arb_policy_idx) {
+            Ok(()) => return TgpProbeOutcome::Ready(env),
+            Err((st, true)) => {
+                if perm_status == 0 {
+                    perm_status = st;
+                }
+            }
+            Err((st, false)) => {
+                if !saw_transient {
+                    saw_transient = true;
+                    transient_status = st;
+                }
+            }
+        }
+        i += 1;
+    }
+    if saw_transient {
+        TgpProbeOutcome::TransientError {
+            last_status: transient_status,
+        }
+    } else {
+        TgpProbeOutcome::Unsupported {
+            last_status: perm_status,
+        }
+    }
+}
+
+/// Inputs for classifying the live per-GPU procfs `Laptop TGP Override` status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaptopTgpStatusInput {
+    pub allow_override: bool,
+    pub is_mobile: bool,
+    pub ac_online: bool,
+    pub raw_target_mw: u32,
+    pub applied_mw: u32,
+    pub yielded_to_external: bool,
+    pub unsupported: bool,
+    pub retries_exhausted: bool,
+    pub pending_retry: bool,
+    pub last_status: u32,
+}
+
+/// Classifies the live per-GPU procfs state `(status_code, applied_mw, last_status)`.
+#[inline]
+pub const fn classify_laptop_tgp_status(inp: LaptopTgpStatusInput) -> (u8, u32, u32) {
+    if !inp.allow_override {
+        return (LAPTOP_TGP_STATUS_UNSET, 0, 0);
+    }
+    if !inp.is_mobile {
+        return (LAPTOP_TGP_STATUS_NON_MOBILE, 0, 0);
+    }
+    if inp.applied_mw != 0 {
+        return (LAPTOP_TGP_STATUS_APPLIED, inp.applied_mw, 0);
+    }
+    if inp.raw_target_mw == 0 {
+        return (LAPTOP_TGP_STATUS_DEFAULT, 0, 0);
+    }
+    if inp.yielded_to_external {
+        return (LAPTOP_TGP_STATUS_YIELDED, 0, 0);
+    }
+    if !inp.ac_online {
+        return (LAPTOP_TGP_STATUS_DC_INACTIVE, 0, 0);
+    }
+    if inp.unsupported {
+        return (LAPTOP_TGP_STATUS_UNSUPPORTED, 0, inp.last_status);
+    }
+    if inp.retries_exhausted {
+        return (LAPTOP_TGP_STATUS_NOT_APPLIED, 0, inp.last_status);
+    }
+    if inp.pending_retry {
+        return (LAPTOP_TGP_STATUS_PENDING, 0, inp.last_status);
+    }
+    (LAPTOP_TGP_STATUS_NOT_APPLIED, 0, inp.last_status)
+}
+
 /// Parses the primary TGP policy index and VBIOS `[limitMin, limitRated, limitMax]` envelope
 /// from an 8,620-byte `0x2080_a618` (`PMGR_PWR_POLICY_GET_INFO`) reply.
 #[inline(never)]
@@ -1154,5 +1268,140 @@ mod tests {
         guard.on_ambiguous_apply(133_000);
         guard.on_ambiguous_apply(134_000);
         assert!(!guard.readback_proves_external_takeover(128_000, 128_000, 110_000));
+    }
+
+    #[test]
+    fn select_tgp_policy_envelope_tries_all_candidates_past_invalid_state() {
+        let envs = [
+            TgpPolicyEnvelope {
+                arb_policy_idx: 0x08,
+                table_slot: 2,
+                limit_min_mw: 5_000,
+                limit_rated_mw: 115_000,
+                limit_max_mw: 140_000,
+            },
+            TgpPolicyEnvelope {
+                arb_policy_idx: 0x03,
+                table_slot: 2,
+                limit_min_mw: 5_000,
+                limit_rated_mw: 115_000,
+                limit_max_mw: 140_000,
+            },
+        ];
+
+        // Candidate 0 returns NV_ERR_INVALID_STATE (0x40), candidate 1 succeeds.
+        let mut tried = [0u8; 2];
+        let mut n = 0usize;
+        let out = select_tgp_policy_envelope(&envs, |idx| {
+            tried[n] = idx;
+            n += 1;
+            if idx == 0x08 {
+                Err((0x40, false))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(n, 2);
+        assert_eq!(tried, [0x08, 0x03]);
+        assert_eq!(out, TgpProbeOutcome::Ready(envs[1]));
+
+        // Both candidates return 0x40 -> tries both, reports TransientError(0x40).
+        let mut count = 0usize;
+        let out_err = select_tgp_policy_envelope(&envs, |_| {
+            count += 1;
+            Err((0x40, false))
+        });
+        assert_eq!(count, 2);
+        assert_eq!(
+            out_err,
+            TgpProbeOutcome::TransientError { last_status: 0x40 }
+        );
+
+        // All permanent unsupported -> Unsupported with first permanent status.
+        let out_perm = select_tgp_policy_envelope(&envs, |_| Err((0x56, true)));
+        assert_eq!(out_perm, TgpProbeOutcome::Unsupported { last_status: 0x56 });
+
+        // Empty slice -> Unsupported(0).
+        assert_eq!(
+            select_tgp_policy_envelope(&[], |_| Ok(())),
+            TgpProbeOutcome::Unsupported { last_status: 0 }
+        );
+    }
+
+    #[test]
+    fn classify_laptop_tgp_status_distinguishes_applied_failed_and_unsupported() {
+        let base = LaptopTgpStatusInput {
+            allow_override: true,
+            is_mobile: true,
+            ac_online: true,
+            raw_target_mw: 80_000,
+            ..LaptopTgpStatusInput::default()
+        };
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                allow_override: false,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_UNSET, 0, 0)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                is_mobile: false,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_NON_MOBILE, 0, 0)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 80_000,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_APPLIED, 80_000, 0)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                retries_exhausted: true,
+                last_status: 0x40,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_NOT_APPLIED, 0, 0x40)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                unsupported: true,
+                last_status: 0x56,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_UNSUPPORTED, 0, 0x56)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                pending_retry: true,
+                last_status: 0x40,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_PENDING, 0, 0x40)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                yielded_to_external: true,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_YIELDED, 0, 0)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                ac_online: false,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_DC_INACTIVE, 0, 0)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                raw_target_mw: 0,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_DEFAULT, 0, 0)
+        );
     }
 }
