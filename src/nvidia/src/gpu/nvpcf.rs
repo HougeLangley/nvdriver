@@ -516,6 +516,7 @@ pub struct LaptopTgpStatusInput {
     pub applied_mw: u32,
     pub uncertain: bool,
     pub restore_pending: bool,
+    pub ext_reconcile_pending: bool,
     pub yielded_to_external: bool,
     pub unsupported: bool,
     pub retries_exhausted: bool,
@@ -534,6 +535,9 @@ pub const fn classify_laptop_tgp_status(inp: LaptopTgpStatusInput) -> (u8, u32, 
     }
     if !inp.is_mobile {
         return (LAPTOP_TGP_STATUS_NON_MOBILE, 0, 0);
+    }
+    if inp.ext_reconcile_pending {
+        return (LAPTOP_TGP_STATUS_PENDING, 0, inp.last_status);
     }
     if inp.applied_mw != 0
         && !inp.uncertain
@@ -1453,6 +1457,28 @@ mod tests {
                 ..base
             }),
             (LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x40)
+        );
+        // External-write reconciliation stays PENDING even if apply retries are exhausted or
+        // apply was permanently blocked, while restore_pending still takes priority over it.
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 80_000,
+                retries_exhausted: true,
+                unsupported: true,
+                ext_reconcile_pending: true,
+                last_status: 0x65,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_PENDING, 0, 0x65)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                restore_pending: true,
+                ext_reconcile_pending: true,
+                last_status: 0x65,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x65)
         );
         assert_eq!(
             classify_laptop_tgp_status(LaptopTgpStatusInput {

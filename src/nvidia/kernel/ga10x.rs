@@ -999,6 +999,8 @@ pub(crate) struct Ga10xGpu {
     /// Last non-zero RM status (or negative errno cast to `u32`) from a laptop TGP probe/apply failure.
     laptop_tgp_last_status: u32,
     laptop_tgp_initialized: bool,
+    /// Set once this instance has adopted any carried pending-restore record before `ACTIVE`.
+    laptop_tgp_adopted: bool,
     /// Disables further TGP override applications after permanent SET/GET rejection without blocking rollback.
     laptop_tgp_apply_blocked: bool,
     /// Records an external admin `0x2080_e61e` takeover `(valid, sysfs_gen, policy_idx)` (all-zero valid).
@@ -4470,6 +4472,7 @@ impl Ga10xGpu {
     /// physical GPU without releasing its `THIS_MODULE` pin until restoration is confirmed.
     /// Called before publishing the slot `ACTIVE` so no worker can race ahead of it.
     fn adopt_pending_tgp_restore_locked(&mut self) {
+        self.laptop_tgp_adopted = true;
         if let Some(key) = self.tgp_device_key() {
             if let Some(entry) = peek_pending_tgp_restore(key) {
                 self.laptop_tgp_guard = entry.guard_snapshot;
@@ -4602,6 +4605,7 @@ impl Ga10xGpu {
                 applied_mw: self.laptop_tgp_guard.applied_mw(),
                 uncertain: self.laptop_tgp_guard.is_uncertain(),
                 restore_pending,
+                ext_reconcile_pending: self.laptop_tgp_ext_ambiguous,
                 yielded_to_external,
                 unsupported,
                 retries_exhausted,
@@ -5175,13 +5179,18 @@ impl Ga10xGpu {
         );
     }
 
-    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
-    /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
-    /// recoverable HBM baseline restore failures.
     #[inline(never)]
-    fn teardown(&mut self) -> (bool, u32) {
-        self.restore_laptop_tgp_override_locked();
-        let (state, last_st) = if self.laptop_tgp_guard.is_active() {
+    fn publish_laptop_tgp_teardown_status_locked(&self) {
+        if !self.laptop_tgp_adopted {
+            // Never erase a predecessor's pending-restore report on an early bring-up failure
+            // that tore down before adopting any carried recovery record.
+            return;
+        }
+        let (state, last_st) = if self.laptop_tgp_guard.is_active()
+            || self
+                .tgp_device_key()
+                .is_some_and(|key| peek_pending_tgp_restore(key).is_some())
+        {
             (
                 nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_RESTORE_PENDING,
                 self.laptop_tgp_last_status,
@@ -5190,6 +5199,15 @@ impl Ga10xGpu {
             (nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_UNSET, 0)
         };
         crate::rmapi_node::publish_laptop_tgp_status(self.gpu_id, state, 0, last_st, 0, 0);
+    }
+
+    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
+    /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
+    /// recoverable HBM baseline restore failures.
+    #[inline(never)]
+    fn teardown(&mut self) -> (bool, u32) {
+        self.restore_laptop_tgp_override_locked();
+        self.publish_laptop_tgp_teardown_status_locked();
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
         // only logged); the buffer itself is the RM API node's, released when the GPU goes
         if self.rusd_linked {
@@ -5280,6 +5298,7 @@ impl Ga10xGpu {
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
         self.restore_laptop_tgp_override_locked();
+        self.publish_laptop_tgp_teardown_status_locked();
         crate::ga10x_events::stop(self, false);
         let gpu_id = self.gpu_id;
         unsafe {
