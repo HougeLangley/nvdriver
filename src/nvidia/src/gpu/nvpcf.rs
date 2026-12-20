@@ -450,6 +450,7 @@ pub const LAPTOP_TGP_STATUS_YIELDED: u8 = 5;
 pub const LAPTOP_TGP_STATUS_UNSUPPORTED: u8 = 6;
 pub const LAPTOP_TGP_STATUS_NOT_APPLIED: u8 = 7;
 pub const LAPTOP_TGP_STATUS_PENDING: u8 = 8;
+pub const LAPTOP_TGP_STATUS_RESTORE_PENDING: u8 = 9;
 
 /// Outcome of probing every candidate VBIOS TGP policy envelope via `0x2080_a61d`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,8 +487,8 @@ pub fn select_tgp_policy_envelope(
                 }
             }
             Err((st, false)) => {
-                if !saw_transient {
-                    saw_transient = true;
+                saw_transient = true;
+                if st != 0 {
                     transient_status = st;
                 }
             }
@@ -513,6 +514,8 @@ pub struct LaptopTgpStatusInput {
     pub ac_online: bool,
     pub raw_target_mw: u32,
     pub applied_mw: u32,
+    pub uncertain: bool,
+    pub restore_pending: bool,
     pub yielded_to_external: bool,
     pub unsupported: bool,
     pub retries_exhausted: bool,
@@ -523,13 +526,21 @@ pub struct LaptopTgpStatusInput {
 /// Classifies the live per-GPU procfs state `(status_code, applied_mw, last_status)`.
 #[inline]
 pub const fn classify_laptop_tgp_status(inp: LaptopTgpStatusInput) -> (u8, u32, u32) {
+    if inp.restore_pending {
+        return (LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, inp.last_status);
+    }
     if !inp.allow_override {
         return (LAPTOP_TGP_STATUS_UNSET, 0, 0);
     }
     if !inp.is_mobile {
         return (LAPTOP_TGP_STATUS_NON_MOBILE, 0, 0);
     }
-    if inp.applied_mw != 0 {
+    if inp.applied_mw != 0
+        && !inp.uncertain
+        && !inp.pending_retry
+        && !inp.retries_exhausted
+        && !inp.unsupported
+    {
         return (LAPTOP_TGP_STATUS_APPLIED, inp.applied_mw, 0);
     }
     if inp.raw_target_mw == 0 {
@@ -701,6 +712,11 @@ impl LaptopTgpGuard {
     #[inline]
     pub const fn applied_mw(&self) -> u32 {
         self.applied_mw
+    }
+
+    #[inline]
+    pub const fn is_uncertain(&self) -> bool {
+        self.uncertain
     }
 
     #[inline]
@@ -1317,6 +1333,45 @@ mod tests {
             TgpProbeOutcome::TransientError { last_status: 0x40 }
         );
 
+        // Candidate 0 returns 0x40 and candidate 1 returns 0x65 -> reports last nonzero 0x65.
+        let out_last_nz = select_tgp_policy_envelope(&envs, |idx| {
+            if idx == 0x08 {
+                Err((0x40, false))
+            } else {
+                Err((0x65, false))
+            }
+        });
+        assert_eq!(
+            out_last_nz,
+            TgpProbeOutcome::TransientError { last_status: 0x65 }
+        );
+
+        // Candidate 0 returns 0 (incomplete reply transient) and candidate 1 returns 0x65 -> 0x65.
+        let out_zero_then_nz = select_tgp_policy_envelope(&envs, |idx| {
+            if idx == 0x08 {
+                Err((0, false))
+            } else {
+                Err((0x65, false))
+            }
+        });
+        assert_eq!(
+            out_zero_then_nz,
+            TgpProbeOutcome::TransientError { last_status: 0x65 }
+        );
+
+        // Candidate 0 returns 0x65 and candidate 1 returns 0 (incomplete reply) -> keeps 0x65.
+        let out_nz_then_zero = select_tgp_policy_envelope(&envs, |idx| {
+            if idx == 0x08 {
+                Err((0x65, false))
+            } else {
+                Err((0, false))
+            }
+        });
+        assert_eq!(
+            out_nz_then_zero,
+            TgpProbeOutcome::TransientError { last_status: 0x65 }
+        );
+
         // All permanent unsupported -> Unsupported with first permanent status.
         let out_perm = select_tgp_policy_envelope(&envs, |_| Err((0x56, true)));
         assert_eq!(out_perm, TgpProbeOutcome::Unsupported { last_status: 0x56 });
@@ -1357,6 +1412,47 @@ mod tests {
                 ..base
             }),
             (LAPTOP_TGP_STATUS_APPLIED, 80_000, 0)
+        );
+        // Uncertain write after a prior confirmed apply must NOT claim APPLIED.
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 80_000,
+                uncertain: true,
+                pending_retry: true,
+                last_status: 0x65,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_PENDING, 0, 0x65)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 80_000,
+                uncertain: true,
+                retries_exhausted: true,
+                last_status: 0x65,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_NOT_APPLIED, 0, 0x65)
+        );
+        // Unconfirmed restore recovery must report RESTORE_PENDING even on battery, default, or disabled.
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 80_000,
+                ac_online: false,
+                restore_pending: true,
+                last_status: 0x65,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x65)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                allow_override: false,
+                restore_pending: true,
+                last_status: 0x40,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x40)
         );
         assert_eq!(
             classify_laptop_tgp_status(LaptopTgpStatusInput {
