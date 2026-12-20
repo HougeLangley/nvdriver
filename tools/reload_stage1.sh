@@ -295,21 +295,27 @@ restore_module() { # fails when the module could not be loaded again
             ;;
         nvidia_modeset)
             insmod "${STOCK_MODESET}" || return 1
+            local modeset_created=0
             if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
-                mknod -m 0000 /dev/nvidia-modeset c 195 254 || true
+                mknod -m 0000 /dev/nvidia-modeset c 195 254 || return 1
+                modeset_created=1
             fi
             if ! nv_rs_load_devnode_policy 2>/dev/null; then
                 NV_RS_DEVFILE_UID=0
                 NV_RS_DEVFILE_GID=0
                 NV_RS_DEVFILE_MODE_OCT="0600"
+                NV_RS_DEVFILE_POLICY_PRESENT=0
             fi
-            nv_rs_apply_devnode_policy /dev/nvidia-modeset || true
+            nv_rs_apply_devnode_policy /dev/nvidia-modeset "$modeset_created" || return 1
             ;;
         nvidia_drm)
             insmod "${STOCK_DRM}" modeset=1 || return 1
             ;;
         nvidia_rs_modeset)
             insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
+            if nv_rs_load_devnode_policy 2>/dev/null; then
+                nv_rs_apply_devnode_policy /dev/nvidia-rs-modeset 0 || return 1
+            fi
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
             fi
@@ -443,26 +449,19 @@ insmod "${RS_KO}" \
 bind_nvidia_rs
 
 nv_rs_load_devnode_policy
-if [ "${NV_RS_DEVFILE_POLICY_PRESENT}" -eq 1 ]; then
-    for dev in /dev/nvidiactl /dev/nvidia[0-9]*; do
-        case "${dev##*/}" in
-            nvidiactl) nv_rs_apply_devnode_policy "$dev" ;;
-            nvidia[0-9]*)
-                [[ "${dev##*/}" =~ ^nvidia[0-9]+$ ]] && nv_rs_apply_devnode_policy "$dev"
-                ;;
-        esac
-    done
-fi
+nv_rs_apply_devnode_policy_all
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
 
 insmod "${BRIDGE_KO}"
 insmod "${STOCK_MODESET}"
+modeset_created=0
 if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
     mknod -m 0000 /dev/nvidia-modeset c 195 254
+    modeset_created=1
 fi
-nv_rs_apply_devnode_policy /dev/nvidia-modeset
+nv_rs_apply_devnode_policy /dev/nvidia-modeset "$modeset_created"
 insmod "${STOCK_DRM}" modeset=1
 
 udevadm trigger --subsystem-match=drm --action=add || true

@@ -405,19 +405,10 @@ fi
 
 # Apply kernel-reported DeviceFile{UID,GID,Mode} policy and UVM symlink.
 EOF
-    declare -f nv_rs_is_u32_dec nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
+    declare -f nv_rs_is_u32_dec nv_rs_load_devnode_policy nv_rs_apply_devnode_policy nv_rs_apply_devnode_policy_all
     cat <<'EOF'
 nv_rs_load_devnode_policy
-if [ "${NV_RS_DEVFILE_POLICY_PRESENT}" -eq 1 ]; then
-    for dev in /dev/nvidiactl /dev/nvidia[0-9]*; do
-        case "${dev##*/}" in
-            nvidiactl) nv_rs_apply_devnode_policy "$dev" ;;
-            nvidia[0-9]*)
-                [[ "${dev##*/}" =~ ^nvidia[0-9]+$ ]] && nv_rs_apply_devnode_policy "$dev"
-                ;;
-        esac
-    done
-fi
+nv_rs_apply_devnode_policy_all
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
@@ -425,13 +416,16 @@ fi
 if [ "$STAGE" = "stage1" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
     insmod "$STOCK_MODESET"
+    modeset_created=0
     if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
         mknod -m 0000 /dev/nvidia-modeset c 195 254
+        modeset_created=1
     fi
-    nv_rs_apply_devnode_policy /dev/nvidia-modeset
+    nv_rs_apply_devnode_policy /dev/nvidia-modeset "$modeset_created"
     insmod "$STOCK_DRM" modeset=1
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"
+    nv_rs_apply_devnode_policy /dev/nvidia-rs-modeset 0
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
         ln -sf nvidia-rs-modeset /dev/nvidia-modeset
     fi

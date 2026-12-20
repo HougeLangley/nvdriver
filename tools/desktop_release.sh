@@ -994,6 +994,7 @@ nv_rs_sign_modules() { # nv_rs_sign_modules REPO_ROOT KO...
 # Unsigned 32-bit decimal check (0..4294967295) without Bash 64-bit wraparound or octal parsing.
 nv_rs_is_u32_dec() {
     local v="$1"
+    local LC_ALL=C
     [[ "$v" =~ ^[0-9]+$ ]] || return 1
     v="${v#"${v%%[!0]*}"}"
     [ -n "$v" ] || return 0
@@ -1041,13 +1042,90 @@ nv_rs_load_devnode_policy() {
 }
 
 # Applies NV_RS_DEVFILE_{UID,GID,MODE_OCT} to a real character device node (never follows symlinks).
+# When created=0 (pre-existing node), never widens a stricter administrator/udev policy:
+#  - skips when procfs params are absent, mode is 0000 (udev-only), or policy is stock 0:0/0666;
+#  - when owner/group already matches (or policy is root-only), only tightens (cur_mode & policy_mode);
+#  - when a non-zero UID/GID policy is set and owner/group differs (e.g. kernel's initial 0:0/0600),
+#    applies chmod 0000 -> chown -> chmod with explicit || return 1 so a failed chown never widens.
 nv_rs_apply_devnode_policy() {
     local dst="$1"
+    local created="${2:-0}"
+    local target_uid="${NV_RS_DEVFILE_UID:-0}"
+    local target_gid="${NV_RS_DEVFILE_GID:-0}"
+    local target_mode="${NV_RS_DEVFILE_MODE_OCT:-0600}"
+    local policy_present="${NV_RS_DEVFILE_POLICY_PRESENT:-0}"
+    local cur_uid cur_gid cur_mode eff_mode
     [ -c "$dst" ] && [ ! -L "$dst" ] || return 0
+    if [ "$created" -eq 0 ]; then
+        if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
+            return 0
+        fi
+        if [ "$target_uid" -eq 0 ] && [ "$target_gid" -eq 0 ] && [ "$target_mode" = "0666" ]; then
+            return 0
+        fi
+        read -r cur_uid cur_gid cur_mode < <(stat -c '%u %g %a' "$dst" 2>/dev/null) || return 1
+        [[ "$cur_uid" =~ ^[0-9]+$ && "$cur_gid" =~ ^[0-9]+$ && "$cur_mode" =~ ^[0-7]{1,4}$ ]] || return 1
+        if [ "$cur_uid" -eq "$target_uid" ] && [ "$cur_gid" -eq "$target_gid" ]; then
+            eff_mode="$(printf '%04o' "$(( 8#$cur_mode & 8#$target_mode ))")"
+            if [ "$eff_mode" != "$(printf '%04o' "$(( 8#$cur_mode ))")" ]; then
+                chmod "$eff_mode" "$dst" || return 1
+            fi
+            return 0
+        fi
+        if [ "$target_uid" -eq 0 ] && [ "$target_gid" -eq 0 ]; then
+            # Policy restricts mode only; never clobber an admin udev group or widen mode.
+            eff_mode="$(printf '%04o' "$(( 8#$cur_mode & 8#$target_mode ))")"
+            if [ "$eff_mode" != "$(printf '%04o' "$(( 8#$cur_mode ))")" ]; then
+                chmod "$eff_mode" "$dst" || return 1
+            fi
+            return 0
+        fi
+    else
+        # Newly created nodes start at 0000; if params are absent or mode is 0 (udev-only),
+        # leave root-only 0600 until udev runs.
+        if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
+            target_uid=0
+            target_gid=0
+            target_mode="0600"
+        fi
+    fi
     # Drop access before chown so there is no window where a stale mode exposes the node.
-    chmod 0000 "$dst"
-    chown --no-dereference "${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}" "$dst"
-    chmod "$NV_RS_DEVFILE_MODE_OCT" "$dst"
+    # Explicit || return 1 preserves fail-closed semantics even if a caller uses || true.
+    chmod 0000 "$dst" || return 1
+    chown --no-dereference "${target_uid}:${target_gid}" "$dst" || return 1
+    chmod "$target_mode" "$dst" || return 1
+}
+
+# Applies the loaded kernel DeviceFile policy to every nvidia_rs control, GPU, UVM, and
+# standalone modeset character node so non-root UID/GID handoff covers all backing devices.
+nv_rs_apply_devnode_policy_all() {
+    local dev_root="${NV_RS_DEV_ROOT:-/dev}"
+    local dev base
+    [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -eq 1 ] || return 0
+    for dev in \
+        "${dev_root}/nvidiactl" \
+        "${dev_root}/nvidia"[0-9]* \
+        "${dev_root}/nvidia-rs-rmapi-ctl" \
+        "${dev_root}/nvidia-rs-rmapi-gpu"[0-9]* \
+        "${dev_root}/nvidia-rs-uvm" \
+        "${dev_root}/nvidia-rs-modeset"; do
+        base="${dev##*/}"
+        case "$base" in
+            nvidiactl|nvidia-rs-rmapi-ctl|nvidia-rs-uvm|nvidia-rs-modeset)
+                nv_rs_apply_devnode_policy "$dev" 0 || return 1
+                ;;
+            nvidia[0-9]*)
+                if [[ "$base" =~ ^nvidia[0-9]+$ ]]; then
+                    nv_rs_apply_devnode_policy "$dev" 0 || return 1
+                fi
+                ;;
+            nvidia-rs-rmapi-gpu[0-9]*)
+                if [[ "$base" =~ ^nvidia-rs-rmapi-gpu[0-9]+$ ]]; then
+                    nv_rs_apply_devnode_policy "$dev" 0 || return 1
+                fi
+                ;;
+        esac
+    done
 }
 
 # Captures live NVreg_DeviceFile{UID,GID,Mode} parameters from sysfs before unloading nvidia_rs.

@@ -1,5 +1,6 @@
 """Offline tests for desktop boot/reload device-node policy helpers (PR B of #1970 split)."""
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -17,7 +18,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         full_env = {"PATH": "/usr/bin:/bin"}
         if env:
             full_env.update(env)
-        script = f"set -euo pipefail\nsource {DESKTOP_RELEASE!s}\n{body}\n"
+        script = f"set -euo pipefail\nsource {shlex.quote(str(DESKTOP_RELEASE))}\n{body}\n"
         return subprocess.run(
             ["bash", "-c", script],
             env=full_env,
@@ -85,27 +86,40 @@ class DesktopDevnodePolicy(unittest.TestCase):
             p = self.run_bash("nv_rs_load_devnode_policy", env={"NV_RS_PROC_PARAMS": str(overflow)})
             self.assertNotEqual(p.returncode, 0)
 
+    def _make_mock_bin(self, root, *, stat_output="0 0 600", chown_status=0):
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for name in ("chmod", "chown"):
+            cmd = bin_dir / name
+            status = chown_status if name == "chown" else 0
+            cmd.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "${0##*/} $*" >> "$CMD_LOG"\n'
+                f'exit {status}\n',
+                encoding="utf-8",
+            )
+            cmd.chmod(0o755)
+        stat_cmd = bin_dir / "stat"
+        stat_cmd.write_text(
+            f'#!/bin/sh\necho "{stat_output}"\n',
+            encoding="utf-8",
+        )
+        stat_cmd.chmod(0o755)
+        return bin_dir
+
     def test_apply_devnode_policy_order_and_symlink_skip(self):
         if not Path("/dev/null").is_char_device():
             self.skipTest("/dev/null char device not available")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
+            bin_dir = self._make_mock_bin(root, stat_output="0 0 600")
             log = root / "cmd.log"
-            for name in ("chmod", "chown"):
-                cmd = bin_dir / name
-                cmd.write_text(
-                    '#!/bin/sh\nprintf "%s\\n" "${0##*/} $*" >> "$CMD_LOG"\n',
-                    encoding="utf-8",
-                )
-                cmd.chmod(0o755)
             link = root / "dev-link"
             link.symlink_to("/dev/null")
             p = self.run_bash(
-                f'NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
-                f'nv_rs_apply_devnode_policy {link!s}\n'
-                f'nv_rs_apply_devnode_policy /dev/null\n',
+                f'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
+                f'nv_rs_apply_devnode_policy {shlex.quote(str(link))} 0\n'
+                f'nv_rs_apply_devnode_policy /dev/null 0\n',
                 env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CMD_LOG": str(log)},
             )
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -118,6 +132,100 @@ class DesktopDevnodePolicy(unittest.TestCase):
                     "chmod 0660 /dev/null",
                 ],
             )
+
+    def test_apply_devnode_policy_stops_before_final_chmod_on_chown_failure_under_or_true(self):
+        if not Path("/dev/null").is_char_device():
+            self.skipTest("/dev/null char device not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = self._make_mock_bin(root, stat_output="0 0 600", chown_status=1)
+            log = root / "cmd.log"
+            p = self.run_bash(
+                'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
+                'rc=0; nv_rs_apply_devnode_policy /dev/null 0 || rc=$?\n'
+                'printf "rc=%d\\n" "$rc"\n',
+                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CMD_LOG": str(log)},
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.strip(), "rc=1")
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                lines,
+                [
+                    "chmod 0000 /dev/null",
+                    "chown --no-dereference 1000:44 /dev/null",
+                ],
+            )
+
+    def test_apply_devnode_policy_never_widens_stricter_existing_mode(self):
+        if not Path("/dev/null").is_char_device():
+            self.skipTest("/dev/null char device not available")
+        cases = [
+            # Stock 0:0/0666 policy leaves an admin-tightened 0600 node untouched.
+            ("0 0 600", "1", "0", "0", "0666", []),
+            # Root-only 0660 leaves an already-stricter 0600 node untouched.
+            ("0 0 600", "1", "0", "0", "0660", []),
+            # Root-only 0660 tightens a 0666 node to 0660 without chown.
+            ("0 0 666", "1", "0", "0", "0660", ["chmod 0660 /dev/null"]),
+            # Matching UID:GID with stricter 0600 stays 0600 (not widened to 0660).
+            ("1000 44 600", "1", "1000", "44", "0660", []),
+            # Mode 0 (udev-only) leaves existing node untouched.
+            ("0 44 660", "1", "0", "0", "0000", []),
+            # Absent procfs params leaves existing node untouched.
+            ("0 0 600", "0", "0", "0", "0600", []),
+        ]
+        for stat_out, present, uid, gid, mode_oct, expected in cases:
+            with self.subTest(stat_out=stat_out, uid=uid, gid=gid, mode_oct=mode_oct):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    bin_dir = self._make_mock_bin(root, stat_output=stat_out)
+                    log = root / "cmd.log"
+                    p = self.run_bash(
+                        f'NV_RS_DEVFILE_POLICY_PRESENT={present} NV_RS_DEVFILE_UID={uid} '
+                        f'NV_RS_DEVFILE_GID={gid} NV_RS_DEVFILE_MODE_OCT={mode_oct}\n'
+                        'nv_rs_apply_devnode_policy /dev/null 0\n',
+                        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CMD_LOG": str(log)},
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+                    self.assertEqual(lines, expected)
+
+    def test_apply_devnode_policy_all_covers_backing_devices(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dev_root = root / "dev"
+            dev_root.mkdir()
+            expected_nodes = [
+                "nvidiactl",
+                "nvidia0",
+                "nvidia-rs-rmapi-ctl",
+                "nvidia-rs-rmapi-gpu0",
+                "nvidia-rs-uvm",
+                "nvidia-rs-modeset",
+            ]
+            for name in expected_nodes + ["nvidia0bad", "nvidia-rs-rmapi-gpuX"]:
+                (dev_root / name).write_text("", encoding="utf-8")
+            p = self.run_bash(
+                f'NV_RS_DEV_ROOT={shlex.quote(str(dev_root))}\n'
+                'NV_RS_DEVFILE_POLICY_PRESENT=1\n'
+                'nv_rs_apply_devnode_policy() { printf "%s\\n" "$1"; }\n'
+                'nv_rs_apply_devnode_policy_all\n',
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            got = [Path(line).name for line in p.stdout.splitlines()]
+            self.assertEqual(got, expected_nodes)
+
+    def test_embedded_boot_helpers_pass_bash_syntax_check(self):
+        p = self.run_bash(
+            'declare -f nv_rs_is_u32_dec nv_rs_load_devnode_policy '
+            'nv_rs_apply_devnode_policy nv_rs_apply_devnode_policy_all'
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with tempfile.TemporaryDirectory() as td:
+            snippet = Path(td) / "embedded.sh"
+            snippet.write_text("#!/bin/bash\nset -euo pipefail\n" + p.stdout, encoding="utf-8")
+            chk = subprocess.run(["bash", "-n", str(snippet)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_save_live_devfile_args(self):
         with tempfile.TemporaryDirectory() as td:
