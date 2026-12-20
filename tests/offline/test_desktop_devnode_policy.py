@@ -94,7 +94,47 @@ class DesktopDevnodePolicy(unittest.TestCase):
             p = self.run_bash("nv_rs_load_devnode_policy", env={"NV_RS_PROC_PARAMS": str(sentinel)})
             self.assertNotEqual(p.returncode, 0)
 
-    def _make_mock_bin(self, root, *, stat_output="0 0 600", chown_status=0):
+    def test_parse_u32_any_matches_kernel_kstrtouint(self):
+        valid = [
+            ("0", "0"),
+            ("+0", "0"),
+            ("00", "0"),
+            ("432", "432"),
+            ("+432", "432"),
+            ("0660", "432"),
+            ("+0660", "432"),
+            ("0x1b0", "432"),
+            ("+0x1b0", "432"),
+            ("0X000001B0", "432"),
+            ("037777777777", "4294967295"),
+            ("0xffffffff", "4294967295"),
+        ]
+        invalid = [
+            "",
+            "+",
+            "++1",
+            "-1",
+            "08",
+            "09",
+            "+08",
+            "078",
+            "0x",
+            "0xg",
+            "040000000000",
+            "0x100000000",
+            "4294967296",
+        ]
+        for raw, expected in valid:
+            with self.subTest(raw=raw):
+                p = self.run_bash(f"nv_rs_parse_u32_any {shlex.quote(raw)}")
+                self.assertEqual(p.returncode, 0, f"{raw!r}: {p.stderr}")
+                self.assertEqual(p.stdout.strip(), expected)
+        for raw in invalid:
+            with self.subTest(raw=raw):
+                p = self.run_bash(f"nv_rs_parse_u32_any {shlex.quote(raw)}")
+                self.assertNotEqual(p.returncode, 0, f"expected invalid: {raw!r}")
+
+    def _make_mock_bin(self, root, *, stat_output="0 0 600", dev_ino="1 100", chown_status=0):
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
         for name in ("chmod", "chown"):
@@ -109,7 +149,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
             cmd.chmod(0o755)
         stat_cmd = bin_dir / "stat"
         stat_cmd.write_text(
-            f'#!/bin/sh\necho "{stat_output}"\n',
+            f'#!/bin/sh\necho "{stat_output} {dev_ino}"\n',
             encoding="utf-8",
         )
         stat_cmd.chmod(0o755)
@@ -124,11 +164,16 @@ class DesktopDevnodePolicy(unittest.TestCase):
             log = root / "cmd.log"
             link = root / "dev-link"
             link.symlink_to("/dev/null")
+            state_dir = root / "handoff-state"
             p = self.run_bash(
                 f'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
                 f'nv_rs_apply_devnode_policy {shlex.quote(str(link))} 0\n'
                 f'nv_rs_apply_devnode_policy /dev/null 0\n',
-                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CMD_LOG": str(log)},
+                env={
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "CMD_LOG": str(log),
+                    "NV_RS_HANDOFF_STATE_DIR": str(state_dir),
+                },
             )
             self.assertEqual(p.returncode, 0, p.stderr)
             lines = log.read_text(encoding="utf-8").splitlines()
@@ -140,19 +185,26 @@ class DesktopDevnodePolicy(unittest.TestCase):
                     "chmod 0660 /dev/null",
                 ],
             )
+            # Marker is cleared on successful handoff.
+            self.assertEqual(list(state_dir.iterdir()), [])
 
-    def test_apply_devnode_policy_stops_before_final_chmod_on_chown_failure_under_or_true(self):
+    def test_apply_devnode_policy_stops_before_final_chmod_and_recovers_on_retry(self):
         if not Path("/dev/null").is_char_device():
             self.skipTest("/dev/null char device not available")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bin_dir = self._make_mock_bin(root, stat_output="0 0 600", chown_status=1)
+            state_dir = root / "handoff-state"
+            bin_fail = self._make_mock_bin(root, stat_output="0 0 600", dev_ino="1 42", chown_status=1)
             log = root / "cmd.log"
             p = self.run_bash(
                 'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
                 'rc=0; nv_rs_apply_devnode_policy /dev/null 0 || rc=$?\n'
                 'printf "rc=%d\\n" "$rc"\n',
-                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CMD_LOG": str(log)},
+                env={
+                    "PATH": f"{bin_fail}:/usr/bin:/bin",
+                    "CMD_LOG": str(log),
+                    "NV_RS_HANDOFF_STATE_DIR": str(state_dir),
+                },
             )
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout.strip(), "rc=1")
@@ -165,21 +217,68 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 ],
             )
 
+            # Retrying on a DIFFERENT inode at 0:0/0000 (e.g. admin-closed node) stays untouched.
+            log.unlink()
+            bin_other = self._make_mock_bin(root, stat_output="0 0 0", dev_ino="1 99", chown_status=0)
+            p_other = self.run_bash(
+                'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
+                'nv_rs_apply_devnode_policy /dev/null 0\n',
+                env={
+                    "PATH": f"{bin_other}:/usr/bin:/bin",
+                    "CMD_LOG": str(log),
+                    "NV_RS_HANDOFF_STATE_DIR": str(state_dir),
+                },
+            )
+            self.assertEqual(p_other.returncode, 0, p_other.stderr)
+            self.assertFalse(log.exists())
+
+            # Re-seed marker via failed handoff on inode 1:42, then retry on inode 1:42 at 0:0/0000.
+            bin_fail2 = self._make_mock_bin(root, stat_output="0 0 600", dev_ino="1 42", chown_status=1)
+            self.run_bash(
+                'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
+                'nv_rs_apply_devnode_policy /dev/null 0 || true\n',
+                env={
+                    "PATH": f"{bin_fail2}:/usr/bin:/bin",
+                    "CMD_LOG": str(log),
+                    "NV_RS_HANDOFF_STATE_DIR": str(state_dir),
+                },
+            )
+            log.unlink()
+            bin_ok = self._make_mock_bin(root, stat_output="0 0 0", dev_ino="1 42", chown_status=0)
+            p_retry = self.run_bash(
+                'NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n'
+                'nv_rs_apply_devnode_policy /dev/null 0\n',
+                env={
+                    "PATH": f"{bin_ok}:/usr/bin:/bin",
+                    "CMD_LOG": str(log),
+                    "NV_RS_HANDOFF_STATE_DIR": str(state_dir),
+                },
+            )
+            self.assertEqual(p_retry.returncode, 0, p_retry.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "chmod 0000 /dev/null",
+                    "chown --no-dereference 1000:44 /dev/null",
+                    "chmod 0660 /dev/null",
+                ],
+            )
+            self.assertEqual(list(state_dir.iterdir()), [])
+
     def test_apply_devnode_policy_never_widens_stricter_existing_mode(self):
         if not Path("/dev/null").is_char_device():
             self.skipTest("/dev/null char device not available")
         cases = [
             # Stock 0:0/0666 policy leaves an admin-tightened 0600 node untouched.
             ("0 0 600", "1", "0", "0", "0666", []),
-            # Root-only 0660 leaves an already-stricter 0600 node untouched.
+            # Root-only 0660 leaves existing nodes untouched (kernel already set initial mode; udev owns further changes).
             ("0 0 600", "1", "0", "0", "0660", []),
-            # Root-only 0660 tightens a 0666 node to 0660 without chown.
-            ("0 0 666", "1", "0", "0", "0660", ["chmod 0660 /dev/null"]),
+            ("0 0 666", "1", "0", "0", "0660", []),
             # Matching UID:GID with stricter 0600 stays 0600 (not widened to 0660).
             ("1000 44 600", "1", "1000", "44", "0660", []),
             # Different non-root ownership (e.g. admin udev rule set 0:44/0600) is NOT widened or chowned.
             ("0 44 600", "1", "1000", "44", "0660", []),
-            # Intentionally closed 0:0/0000 node is NOT widened by a non-zero UID/GID policy.
+            # Intentionally closed 0:0/0000 node (with no helper failure marker) is NOT widened.
             ("0 0 0", "1", "1000", "44", "0660", []),
             # Mode 0 (udev-only) leaves existing node untouched.
             ("0 44 660", "1", "0", "0", "0000", []),
@@ -196,7 +295,11 @@ class DesktopDevnodePolicy(unittest.TestCase):
                         f'NV_RS_DEVFILE_POLICY_PRESENT={present} NV_RS_DEVFILE_UID={uid} '
                         f'NV_RS_DEVFILE_GID={gid} NV_RS_DEVFILE_MODE_OCT={mode_oct}\n'
                         'nv_rs_apply_devnode_policy /dev/null 0\n',
-                        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CMD_LOG": str(log)},
+                        env={
+                            "PATH": f"{bin_dir}:/usr/bin:/bin",
+                            "CMD_LOG": str(log),
+                            "NV_RS_HANDOFF_STATE_DIR": str(root / "handoff-state"),
+                        },
                     )
                     self.assertEqual(p.returncode, 0, p.stderr)
                     lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
@@ -241,30 +344,34 @@ class DesktopDevnodePolicy(unittest.TestCase):
             self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_collect_configured_devfile_args_from_modprobe_and_cmdline(self):
-        if not (shutil.which("modprobe") or Path("/usr/sbin/modprobe").exists() or Path("/sbin/modprobe").exists()):
-            self.skipTest("modprobe not available")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg_dir = root / "modprobe.d"
-            cfg_dir.mkdir()
-            (cfg_dir / "10-base.conf").write_text(
-                'options nvidia-rs NVreg_DeviceFileUID=1000 NVreg_DeviceFileMode=0666 '
-                'NVreg_RegistryDwords="Foo=1; NVreg_DeviceFileMode=0600"\n',
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            showconfig_file = root / "showconfig.txt"
+            mock_mp = bin_dir / "modprobe"
+            mock_mp.write_text(
+                '#!/bin/sh\ncat "$MOCK_SHOWCONFIG"\n',
                 encoding="utf-8",
             )
-            (cfg_dir / "20-override.conf").write_text(
-                'options nvidia_rs NVreg-DeviceFileGID="44" NVreg_DeviceFileMode=0x1b0\n',
+            mock_mp.chmod(0o755)
+
+            showconfig_file.write_text(
+                'options nvidia_rs NVreg_DeviceFileUID=1000 NVreg_DeviceFileMode=bogus '
+                'NVreg_RegistryDwords="Foo=1; NVreg_DeviceFileMode=0600"\n'
+                'options nvidia_rs NVreg-DeviceFileGID="44" NVreg_DeviceFileMode=+0x1b0\n',
                 encoding="utf-8",
             )
             cmdline = root / "cmdline"
             cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
+            base_env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "MOCK_SHOWCONFIG": str(showconfig_file),
+                "NV_RS_PROC_CMDLINE": str(cmdline),
+            }
             p = self.run_bash(
                 'nv_rs_collect_configured_devfile_args && printf "%s\\n" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
-                env={
-                    "PATH": "/usr/sbin:/sbin:/usr/bin:/bin",
-                    "NV_RS_MODPROBE_CONFIG_DIR": str(cfg_dir),
-                    "NV_RS_PROC_CMDLINE": str(cmdline),
-                },
+                env=base_env,
             )
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(
@@ -276,18 +383,18 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 ],
             )
 
-            # /proc/cmdline overrides modprobe.d (matching Linux kernel precedence).
+            # /proc/cmdline overrides modprobe.d (including replacing a stale invalid modprobe value).
+            showconfig_file.write_text(
+                'options nvidia_rs NVreg_DeviceFileUID=1000 NVreg-DeviceFileGID="44" NVreg_DeviceFileMode=bogus\n',
+                encoding="utf-8",
+            )
             cmdline.write_text(
-                "root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode=0600 nvidia-rs.NVreg_DeviceFileUID=2000\n",
+                "root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode=+0600 nvidia-rs.NVreg_DeviceFileUID=2000\n",
                 encoding="utf-8",
             )
             p = self.run_bash(
                 'nv_rs_collect_configured_devfile_args && printf "%s\\n" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
-                env={
-                    "PATH": "/usr/sbin:/sbin:/usr/bin:/bin",
-                    "NV_RS_MODPROBE_CONFIG_DIR": str(cfg_dir),
-                    "NV_RS_PROC_CMDLINE": str(cmdline),
-                },
+                env=base_env,
             )
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(
@@ -299,21 +406,17 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 ],
             )
 
-            # Invalid value or 4294967295 sentinel fails closed.
+            # Invalid winning value (e.g. invalid octal 08, bogus string, or 4294967295 sentinel) fails closed.
+            cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
             for bad_line in (
                 "options nvidia_rs NVreg_DeviceFileMode=bogus\n",
+                "options nvidia_rs NVreg_DeviceFileUID=08\n",
                 "options nvidia_rs NVreg_DeviceFileUID=4294967295\n",
             ):
-                bad_dir = root / f"bad-{abs(hash(bad_line))}"
-                bad_dir.mkdir()
-                (bad_dir / "10-bad.conf").write_text(bad_line, encoding="utf-8")
+                showconfig_file.write_text(bad_line, encoding="utf-8")
                 p = self.run_bash(
                     "nv_rs_collect_configured_devfile_args",
-                    env={
-                        "PATH": "/usr/sbin:/sbin:/usr/bin:/bin",
-                        "NV_RS_MODPROBE_CONFIG_DIR": str(bad_dir),
-                        "NV_RS_PROC_CMDLINE": str(root / "no-cmdline"),
-                    },
+                    env=base_env,
                 )
                 self.assertNotEqual(p.returncode, 0, bad_line)
 

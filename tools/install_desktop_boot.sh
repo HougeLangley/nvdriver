@@ -409,7 +409,10 @@ if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     exit 1
 fi
 
-# Apply kernel-reported DeviceFile{UID,GID,Mode} policy and UVM symlink.
+# Settle udev rules for newly registered nvidia_rs nodes before applying any non-root UID/GID handoff.
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 || true
+fi
 nv_rs_load_devnode_policy
 nv_rs_apply_devnode_policy_all
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
@@ -419,15 +422,16 @@ fi
 if [ "$STAGE" = "stage1" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
     insmod "$STOCK_MODESET"
-    modeset_created=0
     if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
         mknod -m 0000 /dev/nvidia-modeset c 195 254
-        modeset_created=1
+        nv_rs_apply_devnode_policy /dev/nvidia-modeset 1
     fi
-    nv_rs_apply_devnode_policy /dev/nvidia-modeset "$modeset_created"
     insmod "$STOCK_DRM" modeset=1
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm settle --timeout=10 || true
+    fi
     nv_rs_apply_devnode_policy /dev/nvidia-rs-modeset 0
     nv_rs_apply_devnode_policy /dev/nvidia-modeset 0
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then

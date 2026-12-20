@@ -304,13 +304,18 @@ restore_module() { # fails when the module could not be loaded again
                 [ "$modeset_created" -eq 1 ] && rm -f /dev/nvidia-modeset || true
                 return 1
             fi
-            nv_rs_apply_devnode_policy /dev/nvidia-modeset "$modeset_created" || return 1
+            if [ "$modeset_created" -eq 1 ]; then
+                nv_rs_apply_devnode_policy /dev/nvidia-modeset 1 || return 1
+            fi
             ;;
         nvidia_drm)
             insmod "${STOCK_DRM}" modeset=1 || return 1
             ;;
         nvidia_rs_modeset)
             insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
+            if command -v udevadm >/dev/null 2>&1; then
+                udevadm settle --timeout=10 || true
+            fi
             nv_rs_load_devnode_policy || return 1
             nv_rs_apply_devnode_policy /dev/nvidia-rs-modeset 0 || return 1
             nv_rs_apply_devnode_policy /dev/nvidia-modeset 0 || return 1
@@ -355,10 +360,18 @@ wait_nvidia_rs_unloadable() {
 rollback_teardown() {
     local reason="$1"
     echo "error: teardown failed (${reason}); restoring removed modules..." >&2
-    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && ! bind_nvidia_rs; then
-        exit 1
-    fi
     local i failed=0
+    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then
+        if ! bind_nvidia_rs; then
+            exit 1
+        fi
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm settle --timeout=10 || true
+        fi
+        if ! nv_rs_load_devnode_policy || ! nv_rs_apply_devnode_policy_all; then
+            failed=1
+        fi
+    fi
     for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
         echo "  restoring ${REMOVED_MODS[$i]}" >&2
         if ! restore_module "${REMOVED_MODS[$i]}"; then
@@ -448,6 +461,9 @@ insmod "${RS_KO}" \
 
 bind_nvidia_rs
 
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 || true
+fi
 nv_rs_load_devnode_policy
 nv_rs_apply_devnode_policy_all
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
@@ -456,12 +472,10 @@ fi
 
 insmod "${BRIDGE_KO}"
 insmod "${STOCK_MODESET}"
-modeset_created=0
 if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
     mknod -m 0000 /dev/nvidia-modeset c 195 254
-    modeset_created=1
+    nv_rs_apply_devnode_policy /dev/nvidia-modeset 1
 fi
-nv_rs_apply_devnode_policy /dev/nvidia-modeset "$modeset_created"
 insmod "${STOCK_DRM}" modeset=1
 
 udevadm trigger --subsystem-match=drm --action=add || true

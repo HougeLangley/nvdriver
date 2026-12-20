@@ -1002,12 +1002,15 @@ nv_rs_is_u32_dec() {
     [ "${#v}" -eq 10 ] && [[ ! "$v" > "4294967295" ]]
 }
 
-# Parses an unsigned 32-bit integer in Linux kstrtouint(val, 0, ...) format (decimal, 0-octal,
-# or 0x-hex) without Bash 64-bit wraparound and prints its canonical decimal value.
+# Parses an unsigned 32-bit integer in Linux kstrtouint(val, 0, ...) format (optional leading '+',
+# decimal, 0-octal, or 0x-hex) without Bash 64-bit wraparound and prints its canonical decimal value.
 nv_rs_parse_u32_any() {
     local v="$1" body
     local LC_ALL=C
-    if [[ "$v" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+    v="${v#+}"
+    [ -n "$v" ] || return 1
+    if [[ "$v" =~ ^0[xX] ]]; then
+        [[ "$v" =~ ^0[xX][0-9a-fA-F]+$ ]] || return 1
         body="${v:2}"
         body="${body#"${body%%[!0]*}"}"
         if [ -z "$body" ]; then
@@ -1018,7 +1021,10 @@ nv_rs_parse_u32_any() {
         printf '%u\n' "$(( 16#$body ))"
         return 0
     fi
-    if [[ "$v" =~ ^0[0-7]+$ ]]; then
+    if [[ "$v" =~ ^0. ]]; then
+        # Once octal syntax is selected (leading '0' followed by more characters), reject
+        # non-octal digits such as '08' instead of falling back to decimal.
+        [[ "$v" =~ ^0[0-7]+$ ]] || return 1
         body="${v#"${v%%[!0]*}"}"
         if [ -z "$body" ]; then
             printf '0\n'
@@ -1068,43 +1074,31 @@ nv_rs_split_option_tokens() {
     fi
 }
 
-# Validates and records a single NVreg_DeviceFile{UID,GID,Mode} assignment into cfg_{uid,gid,mode}.
+# Records the latest raw NVreg_DeviceFile{UID,GID,Mode} assignment so precedence (later
+# modprobe.d files and /proc/cmdline) is resolved before validating the winning value.
 nv_rs_record_devfile_opt() {
-    local k="${1//-/_}" v="$2" parsed
+    local k="${1//-/_}" v="$2"
     case "$k" in
-        NVreg_DeviceFileUID|NVreg_DeviceFileGID|NVreg_DeviceFileMode) ;;
-        *) return 0 ;;
-    esac
-    parsed="$(nv_rs_parse_u32_any "$v")" || {
-        echo "error: invalid configured ${k}='${v}'" >&2
-        return 1
-    }
-    case "$k" in
-        NVreg_DeviceFileUID)
-            [ "$parsed" -ne 4294967295 ] || { echo "error: unsupported sentinel ${k}=4294967295" >&2; return 1; }
-            NV_RS_CFG_UID="$parsed"
-            ;;
-        NVreg_DeviceFileGID)
-            [ "$parsed" -ne 4294967295 ] || { echo "error: unsupported sentinel ${k}=4294967295" >&2; return 1; }
-            NV_RS_CFG_GID="$parsed"
-            ;;
-        NVreg_DeviceFileMode)
-            NV_RS_CFG_MODE="$parsed"
-            ;;
+        NVreg_DeviceFileUID)  NV_RS_CFG_UID_SET=1;  NV_RS_CFG_UID_RAW="$v" ;;
+        NVreg_DeviceFileGID)  NV_RS_CFG_GID_SET=1;  NV_RS_CFG_GID_RAW="$v" ;;
+        NVreg_DeviceFileMode) NV_RS_CFG_MODE_SET=1; NV_RS_CFG_MODE_RAW="$v" ;;
     esac
 }
 
 # Collects configured NVreg_DeviceFile{UID,GID,Mode} options for nvidia_rs from modprobe
 # configuration (modprobe --showconfig) and /proc/cmdline into NV_RS_CONFIGURED_DEVFILE_ARGS
-# (as canonical decimal key=value arguments for insmod). Fails closed on unreadable/invalid
-# configured values or the (uid_t)/(gid_t)-1 sentinel (4294967295).
+# (as canonical decimal key=value arguments for insmod). Applies precedence before validating
+# the selected values; fails closed on invalid winning values or the 4294967295 UID/GID sentinel.
 nv_rs_collect_configured_devfile_args() {
     local cfg_dir="${NV_RS_MODPROBE_CONFIG_DIR:-}"
     local cmdline_file="${NV_RS_PROC_CMDLINE:-/proc/cmdline}"
-    local mp="" cfg_out="" line kw mod rest tok kv
-    NV_RS_CFG_UID=""
-    NV_RS_CFG_GID=""
-    NV_RS_CFG_MODE=""
+    local mp="" cfg_out="" line kw mod rest tok kv parsed
+    NV_RS_CFG_UID_SET=0
+    NV_RS_CFG_GID_SET=0
+    NV_RS_CFG_MODE_SET=0
+    NV_RS_CFG_UID_RAW=""
+    NV_RS_CFG_GID_RAW=""
+    NV_RS_CFG_MODE_RAW=""
     NV_RS_CONFIGURED_DEVFILE_ARGS=()
 
     if command -v modprobe >/dev/null 2>&1; then
@@ -1141,7 +1135,7 @@ nv_rs_collect_configured_devfile_args() {
             }
             for tok in "${NV_RS_OPT_TOKENS[@]}"; do
                 [[ "$tok" == *=* ]] || continue
-                nv_rs_record_devfile_opt "${tok%%=*}" "${tok#*=}" || return 1
+                nv_rs_record_devfile_opt "${tok%%=*}" "${tok#*=}"
             done
         done <<< "$cfg_out"
     fi
@@ -1154,16 +1148,42 @@ nv_rs_collect_configured_devfile_args() {
                 case "$tok" in
                     nvidia_rs.*=*|nvidia-rs.*=*)
                         kv="${tok#*.}"
-                        nv_rs_record_devfile_opt "${kv%%=*}" "${kv#*=}" || return 1
+                        nv_rs_record_devfile_opt "${kv%%=*}" "${kv#*=}"
                         ;;
                 esac
             done
         fi
     fi
 
-    [ -n "$NV_RS_CFG_UID" ] && NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileUID=${NV_RS_CFG_UID}")
-    [ -n "$NV_RS_CFG_GID" ] && NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileGID=${NV_RS_CFG_GID}")
-    [ -n "$NV_RS_CFG_MODE" ] && NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileMode=${NV_RS_CFG_MODE}")
+    if [ "$NV_RS_CFG_UID_SET" -eq 1 ]; then
+        parsed="$(nv_rs_parse_u32_any "$NV_RS_CFG_UID_RAW")" || {
+            echo "error: invalid configured NVreg_DeviceFileUID='${NV_RS_CFG_UID_RAW}'" >&2
+            return 1
+        }
+        if [ "$parsed" -eq 4294967295 ]; then
+            echo "error: unsupported sentinel NVreg_DeviceFileUID=4294967295" >&2
+            return 1
+        fi
+        NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileUID=${parsed}")
+    fi
+    if [ "$NV_RS_CFG_GID_SET" -eq 1 ]; then
+        parsed="$(nv_rs_parse_u32_any "$NV_RS_CFG_GID_RAW")" || {
+            echo "error: invalid configured NVreg_DeviceFileGID='${NV_RS_CFG_GID_RAW}'" >&2
+            return 1
+        }
+        if [ "$parsed" -eq 4294967295 ]; then
+            echo "error: unsupported sentinel NVreg_DeviceFileGID=4294967295" >&2
+            return 1
+        fi
+        NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileGID=${parsed}")
+    fi
+    if [ "$NV_RS_CFG_MODE_SET" -eq 1 ]; then
+        parsed="$(nv_rs_parse_u32_any "$NV_RS_CFG_MODE_RAW")" || {
+            echo "error: invalid configured NVreg_DeviceFileMode='${NV_RS_CFG_MODE_RAW}'" >&2
+            return 1
+        }
+        NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileMode=${parsed}")
+    fi
     return 0
 }
 
@@ -1209,12 +1229,14 @@ nv_rs_load_devnode_policy() {
 }
 
 # Applies NV_RS_DEVFILE_{UID,GID,MODE_OCT} to a real character device node (never follows symlinks).
-# When created=0 (pre-existing node), never widens a stricter administrator/udev policy:
-#  - skips when procfs params are absent, mode is 0000 (udev-only), or policy is stock 0:0/0666;
-#  - only performs full ownership+mode handoff on unprovisioned initial kernel nodes (0:0/0600)
-#    when a non-zero UID or GID policy is active;
-#  - for all other existing nodes (matching owner/group, root-only policy, or admin-provisioned
-#    ownership/mode such as 0:44/0600 or 0:0/0000), preserves ownership and only tightens mode.
+# When created=0 (pre-existing kernel-created nvidia_rs node):
+#  - skips when procfs params are absent, mode is 0000 (udev-only), or policy is root-owned (0:0),
+#    because the kernel already created the node with nv_rs_devnode_initial_mode and udev owns any
+#    further adjustments (avoiding races or clobbering stricter administrator udev rules);
+#  - when a non-zero UID or GID policy is active, performs ownership+mode handoff ONLY on an
+#    unprovisioned initial kernel node (0:0/0600) or to recover an interrupted/failed helper handoff
+#    recorded for that exact (dev:ino) under NV_RS_HANDOFF_STATE_DIR (/run/nvidia-rs-devnode-handoff);
+#    administrator-closed 0000 nodes and custom-owned nodes are preserved untouched.
 # When created=1 (freshly mknod'd at 0000), removes the half-created node if chown/chmod fails
 # so retries never encounter a stranded 0000 inode.
 nv_rs_apply_devnode_policy() {
@@ -1224,38 +1246,39 @@ nv_rs_apply_devnode_policy() {
     local target_gid="${NV_RS_DEVFILE_GID:-0}"
     local target_mode="${NV_RS_DEVFILE_MODE_OCT:-0600}"
     local policy_present="${NV_RS_DEVFILE_POLICY_PRESENT:-0}"
-    local cur_uid cur_gid cur_mode cur_mode_oct eff_mode
+    local state_dir="${NV_RS_HANDOFF_STATE_DIR:-/run/nvidia-rs-devnode-handoff}"
+    local cur_uid cur_gid cur_mode cur_dev cur_ino cur_mode_oct marker="" marker_key="" prev_id=""
     [ -c "$dst" ] && [ ! -L "$dst" ] || return 0
     if [ "$created" -eq 0 ]; then
         if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
             return 0
         fi
-        if [ "$target_uid" -eq 0 ] && [ "$target_gid" -eq 0 ] && [ "$target_mode" = "0666" ]; then
+        if [ "$target_uid" -eq 0 ] && [ "$target_gid" -eq 0 ]; then
             return 0
         fi
-        read -r cur_uid cur_gid cur_mode < <(stat -c '%u %g %a' "$dst" 2>/dev/null) || return 1
-        [[ "$cur_uid" =~ ^[0-9]+$ && "$cur_gid" =~ ^[0-9]+$ && "$cur_mode" =~ ^[0-7]{1,4}$ ]] || return 1
+        read -r cur_uid cur_gid cur_mode cur_dev cur_ino < <(stat -c '%u %g %a %d %i' "$dst" 2>/dev/null) || return 1
+        [[ "$cur_uid" =~ ^[0-9]+$ && "$cur_gid" =~ ^[0-9]+$ && "$cur_mode" =~ ^[0-7]{1,4}$ && "$cur_dev" =~ ^[0-9]+$ && "$cur_ino" =~ ^[0-9]+$ ]] || return 1
         cur_mode_oct="$(printf '%04o' "$(( 8#$cur_mode ))")"
-        if [ "$target_uid" -ne 0 ] || [ "$target_gid" -ne 0 ]; then
-            if [ "$cur_uid" -ne 0 ] || [ "$cur_gid" -ne 0 ] || [ "$cur_mode_oct" != "0600" ]; then
-                # Not an unprovisioned initial kernel node (0:0/0600): preserve admin/udev
-                # ownership and only tighten permissions if the node already matches policy owner.
-                if [ "$cur_uid" -eq "$target_uid" ] && [ "$cur_gid" -eq "$target_gid" ]; then
-                    eff_mode="$(printf '%04o' "$(( 8#$cur_mode & 8#$target_mode ))")"
-                    if [ "$eff_mode" != "$cur_mode_oct" ]; then
-                        chmod "$eff_mode" "$dst" || return 1
-                    fi
-                fi
-                return 0
-            fi
+        marker_key="${dst#/}"
+        marker_key="${marker_key//\//_}"
+        marker="${state_dir}/${marker_key}"
+        if [ -r "$marker" ] && [ ! -L "$marker" ]; then
+            IFS= read -r prev_id < "$marker" || prev_id=""
+        fi
+        if [ "$cur_uid" -eq 0 ] && [ "$cur_gid" -eq 0 ] && [ "$cur_mode_oct" = "0600" ]; then
+            : # Unprovisioned initial kernel node (0:0/0600): proceed to ownership+mode handoff.
+        elif [ -n "$prev_id" ] && [ "$prev_id" = "${cur_dev}:${cur_ino}" ] && [ "$cur_mode_oct" = "0000" ]; then
+            : # Recover a helper-owned failed/interrupted handoff on this exact inode.
         else
-            # Policy restricts mode only; never clobber an admin udev group or widen mode.
-            eff_mode="$(printf '%04o' "$(( 8#$cur_mode & 8#$target_mode ))")"
-            if [ "$eff_mode" != "$cur_mode_oct" ]; then
-                chmod "$eff_mode" "$dst" || return 1
+            if [ -e "$marker" ] && [ ! -L "$marker" ]; then
+                rm -f "$marker" 2>/dev/null || true
             fi
             return 0
         fi
+        mkdir -p -m 0700 "$state_dir" || return 1
+        [ ! -L "$state_dir" ] || return 1
+        rm -f "$marker" || return 1
+        printf '%s:%s\n' "$cur_dev" "$cur_ino" > "$marker" || return 1
     else
         # Newly created nodes start at 0000; if params are absent or mode is 0 (udev-only),
         # leave root-only 0600 until udev runs.
@@ -1272,6 +1295,9 @@ nv_rs_apply_devnode_policy() {
         || ! chmod "$target_mode" "$dst"; then
         [ "$created" -eq 1 ] && rm -f "$dst" || true
         return 1
+    fi
+    if [ -n "$marker" ] && [ -e "$marker" ] && [ ! -L "$marker" ]; then
+        rm -f "$marker" 2>/dev/null || true
     fi
 }
 
